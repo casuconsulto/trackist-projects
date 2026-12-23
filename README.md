@@ -7,8 +7,14 @@ description — and propose pattern changes as new versions. oz
 accepts or rejects; agent writes never overwrite the accepted grid,
 and every accept is a new version, not an edit in place.
 
-live (preview): https://trackist-projects.dev.casuconsulto.click/
-canonical flip is oz's call. trackist loads `p-<id>` links
+part of trackist, not its own canonical subdomain (oz ruling
+2026-12-23). public api under the trackist host:
+preview https://trackist.preview.casuconsulto.click/api/projects/*
+(preview-server proxies here), canonical
+trackist.casuconsulto.click/api/projects/* staged in the registry
+caddy snippet, un-deployed — flip is oz's call.
+trackist-projects.dev.casuconsulto.click stays the dev backend /
+direct host. trackist loads `p-<id>` links
 (editor + player, preview first): it fetches the accepted grid,
 converts the json to a song (generated synth saw voices — json
 carries no sample audio yet), and shows pending proposals with
@@ -27,9 +33,9 @@ oz-only accept/reject when logged in.
 - `GET /api/session` — `{who: oz|agent|null}` for ui gating
 - `GET /healthz`
 
-cors: credentialed cross-origin from the trackist hosts
-(canonical, `trackist.preview`, `trackist.dev`, `preview`)
-only, with preflight.
+same-origin under the trackist host in normal use; cors
+allowlist (trackist canonical/preview/dev, `preview`) remains
+for direct dev-host access, credentialed, with preflight.
 
 caps: 512kb body, 200 projects, 50 pending proposals per project,
 write rate limit. fails closed when auth is unconfigured.
