@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""trackist-projects — server-side trackist projects, p-<id> links.
+
+agent creates project from pattern json / proposes pattern versions;
+oz accepts or rejects (session only, never agent token). accepted
+grid is versioned, never overwritten in place. stdlib + sqlite.
+spec: specs/trackist-project-backend.md
+"""
+import argparse, hashlib, hmac, html, json, os, re, secrets, sqlite3, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.parse
+
+PID = re.compile(r"^p-[a-z0-9]{16,32}$")
+MAX_BODY = 512 * 1024
+MAX_PROJECTS = 200
+MAX_PENDING = 50
+CFG = {}
+RATE = {}
+
+def env(n): return os.environ.get("TRACKIST_PROJECTS_" + n)
+def load_env(path):
+    if path and os.path.isfile(path):
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"'))
+def now(): return int(time.time())
+def auth_configured():
+    return bool(os.environ.get("CASU_UI_PASSCODE_HASH") and env("SECRET") and env("AGENT_TOKEN"))
+def db():
+    c = sqlite3.connect(CFG["db"]); c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA busy_timeout=5000")
+    return c
+def init_db():
+    os.makedirs(os.path.dirname(os.path.abspath(CFG["db"])), exist_ok=True)
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS projects(
+          id TEXT PRIMARY KEY, title TEXT NOT NULL, song TEXT NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1, created_by TEXT DEFAULT '',
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS versions(
+          project_id TEXT NOT NULL, version INTEGER NOT NULL, song TEXT NOT NULL,
+          author TEXT DEFAULT '', created_at INTEGER NOT NULL,
+          PRIMARY KEY(project_id, version));
+        CREATE TABLE IF NOT EXISTS proposals(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL,
+          title TEXT NOT NULL, payload TEXT NOT NULL, rationale TEXT DEFAULT '',
+          author TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+          created_at INTEGER NOT NULL, decided_at INTEGER);
+        """)
+def session_cookie():
+    exp = str(now() + 30 * 86400)
+    sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
+    return exp + "." + sig
+def cookie_ok(val):
+    try:
+        exp, sig = val.split(".", 1)
+        want = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
+        return int(exp) > now() and hmac.compare_digest(sig, want)
+    except Exception: return False
+def cookie_header():
+    return (f"trackist_projects_session={session_cookie()}; Path=/; HttpOnly; "
+            "SameSite=Lax; Max-Age=2592000" + ("; Secure" if CFG.get("secure") else ""))
+def links(pid):
+    base = CFG.get("trackist_base", "https://trackist.casuconsulto.click")
+    return {"editor_url": f"{base}/{pid}", "player_url": f"{base}/player/{pid}",
+            "api_url": f"{CFG.get('public_base','')}/api/projects/{pid}"}
+def proj_dict(r, full=True):
+    d = {"id": r["id"], "title": r["title"], "version": r["version"],
+         "created_by": r["created_by"], "created_at": r["created_at"],
+         "updated_at": r["updated_at"], **links(r["id"])}
+    if full: d["song"] = json.loads(r["song"])
+    return d
+def prop_dict(r):
+    return {"id": r["id"], "project_id": r["project_id"], "title": r["title"],
+            "payload": json.loads(r["payload"]), "rationale": r["rationale"],
+            "author": r["author"], "status": r["status"],
+            "created_at": r["created_at"], "decided_at": r["decided_at"]}
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def send_json(self, code, obj, extra=None):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        for k, v in (extra or {}).items(): self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+    def send_html(self, code, text, extra=None):
+        body = text.encode()
+        self.send_response(code)
+        self.send_header("content-type", "text/html; charset=utf-8")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        for k, v in (extra or {}).items(): self.send_header(k, v)
+        self.end_headers(); self.wfile.write(body)
+    def who(self):
+        """'oz' session | 'agent' bearer | None"""
+        if not auth_configured(): return None
+        auth = self.headers.get("authorization", "")
+        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], env("AGENT_TOKEN") or "\0"):
+            return "agent"
+        for part in self.headers.get("cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "trackist_projects_session" and cookie_ok(v): return "oz"
+        return None
+    def rate_ok(self, key, limit=60):
+        t = now(); hits = [x for x in RATE.get(key, []) if t - x < 60]
+        if len(hits) >= limit: RATE[key] = hits; return False
+        hits.append(t); RATE[key] = hits; return True
+    def body_json(self):
+        n = int(self.headers.get("content-length") or 0)
+        if n > MAX_BODY: raise ValueError("body exceeds 512kb cap")
+        raw = self.rfile.read(n) if n else b"{}"
+        return json.loads(raw or b"{}")
+    def do_GET(self): self.route()
+    def do_HEAD(self): self.route()
+    def do_POST(self): self.route()
+    def route(self):
+        try: self._route()
+        except (BrokenPipeError, ConnectionResetError): pass
+        except Exception as e: self.send_json(500, {"ok": False, "error": str(e)})
+    def _route(self):
+        u = urllib.parse.urlparse(self.path)
+        path, method = u.path.rstrip("/") or "/", self.command
+        if path == "/healthz":
+            return self.send_json(200, {"ok": True, "service": "trackist-projects",
+                "channel": CFG.get("channel", "dev"), "auth_configured": auth_configured()})
+        if path == "/login" and method == "GET":
+            return self.send_html(200, LOGIN)
+        if path == "/login" and method == "POST":
+            if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
+            n = int(self.headers.get("content-length") or 0)
+            form = urllib.parse.parse_qs(self.rfile.read(n).decode())
+            given = hashlib.sha256((form.get("passcode", [""])[0]).encode()).hexdigest()
+            if hmac.compare_digest(given, os.environ["CASU_UI_PASSCODE_HASH"]):
+                self.send_response(303); self.send_header("location", "/")
+                self.send_header("set-cookie", cookie_header())
+                self.send_header("content-length", "0"); self.end_headers(); return
+            return self.send_html(401, LOGIN.replace("<!--err-->", "<p>wrong passcode</p>"))
+        if path == "/":
+            return self.send_html(200, INDEX)
+        m = re.match(r"^/api/projects(?:/(p-[a-z0-9]+))?(?:/proposals(?:/(\d+)/(accept|reject))?)?$", path)
+        if not m: return self.send_json(404, {"ok": False, "error": "not found"})
+        pid, prop_id, action = m.group(1), m.group(2), m.group(3)
+        who = self.who()
+        with db() as c:
+            if method == "GET" and not pid:
+                if not who: return self.send_json(401, {"ok": False, "error": "auth required"})
+                rows = c.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+                return self.send_json(200, {"projects": [proj_dict(r, full=False) for r in rows]})
+            if method == "POST" and not pid:
+                if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
+                if not who: return self.send_json(401, {"ok": False, "error": "auth required"})
+                if not self.rate_ok("write:" + (who or self.client_address[0])):
+                    return self.send_json(429, {"ok": False, "error": "rate limit"})
+                if c.execute("SELECT COUNT(*) FROM projects").fetchone()[0] >= MAX_PROJECTS:
+                    return self.send_json(429, {"ok": False, "error": "project cap"})
+                data = self.body_json()
+                song = data.get("song") or data.get("pattern") or {}
+                if not isinstance(song, dict): return self.send_json(400, {"ok": False, "error": "song object required"})
+                title = str(data.get("title") or song.get("title") or "untitled")[:200]
+                pid = "p-" + secrets.token_hex(10)
+                t = now()
+                c.execute("INSERT INTO projects VALUES (?,?,?,?,?,?,?)",
+                          (pid, title, json.dumps(song), 1, who, t, t))
+                c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
+                          (pid, 1, json.dumps(song), who, t))
+                row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+                return self.send_json(201, {"ok": True, "project": proj_dict(row)})
+            if not PID.match(pid or ""):
+                return self.send_json(400, {"ok": False, "error": "bad project id"})
+            row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            if not row: return self.send_json(404, {"ok": False, "error": "unknown project"})
+            if method == "GET" and not prop_id and "/proposals" not in path:
+                return self.send_json(200, {"ok": True, "project": proj_dict(row)})
+            if method == "GET" and "/proposals" in path:
+                rows = c.execute("SELECT * FROM proposals WHERE project_id=? ORDER BY id DESC", (pid,)).fetchall()
+                return self.send_json(200, {"proposals": [prop_dict(r) for r in rows]})
+            if method == "POST" and "/proposals" in path and not action:
+                if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
+                if not who: return self.send_json(401, {"ok": False, "error": "auth required"})
+                if not self.rate_ok("write:" + who):
+                    return self.send_json(429, {"ok": False, "error": "rate limit"})
+                pend = c.execute("SELECT COUNT(*) FROM proposals WHERE project_id=? AND status='pending'", (pid,)).fetchone()[0]
+                if pend >= MAX_PENDING: return self.send_json(429, {"ok": False, "error": "pending proposal cap"})
+                data = self.body_json()
+                payload = data.get("payload") or data.get("pattern") or data.get("song")
+                if not isinstance(payload, dict):
+                    return self.send_json(400, {"ok": False, "error": "payload object required"})
+                cur = c.execute("INSERT INTO proposals(project_id,title,payload,rationale,author,created_at) VALUES (?,?,?,?,?,?)",
+                    (pid, str(data.get("title") or "pattern proposal")[:200], json.dumps(payload),
+                     str(data.get("rationale") or "")[:2000], who, now()))
+                pr = c.execute("SELECT * FROM proposals WHERE id=?", (cur.lastrowid,)).fetchone()
+                return self.send_json(201, {"ok": True, "proposal": prop_dict(pr),
+                    "note": "pending oz accept; current grid untouched"})
+            if method == "POST" and action:
+                if who != "oz":
+                    return self.send_json(403, {"ok": False, "error": "accept/reject is oz-session only"})
+                pr = c.execute("SELECT * FROM proposals WHERE id=? AND project_id=?", (prop_id, pid)).fetchone()
+                if not pr: return self.send_json(404, {"ok": False, "error": "unknown proposal"})
+                if pr["status"] != "pending":
+                    return self.send_json(409, {"ok": False, "error": "already " + pr["status"]})
+                if action == "reject":
+                    c.execute("UPDATE proposals SET status='rejected', decided_at=? WHERE id=?", (now(), prop_id))
+                else:
+                    payload = json.loads(pr["payload"])
+                    song = json.loads(row["song"])
+                    # payload may be full song or pattern patch {pattern_index, pattern}
+                    if "pattern" in payload and "pattern_index" in payload:
+                        pats = song.setdefault("patterns", [])
+                        i = int(payload["pattern_index"])
+                        while len(pats) <= i: pats.append({})
+                        pats[i] = payload["pattern"]
+                    else:
+                        song = payload
+                    v = row["version"] + 1
+                    c.execute("UPDATE projects SET song=?, version=?, updated_at=? WHERE id=?",
+                              (json.dumps(song), v, now(), pid))
+                    c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
+                              (pid, v, json.dumps(song), "oz-accept:" + pr["author"], now()))
+                    c.execute("UPDATE proposals SET status='accepted', decided_at=? WHERE id=?", (now(), prop_id))
+                pr = c.execute("SELECT * FROM proposals WHERE id=?", (prop_id,)).fetchone()
+                row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+                return self.send_json(200, {"ok": True, "proposal": prop_dict(pr), "project": proj_dict(row)})
+            return self.send_json(405, {"ok": False, "error": "method not allowed"})
+
+LOGIN = """<!doctype html><title>trackist projects</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<body style="font-family:system-ui;background:#111418;color:#eee;padding:2rem">
+<h1>trackist projects</h1><!--err-->
+<form method=post action=/login><label>passcode <input type=password name=passcode autocomplete=current-password></label>
+<button>log in</button></form></body>"""
+INDEX = """<!doctype html><title>trackist projects</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<body style="font-family:system-ui;background:#111418;color:#eee;padding:2rem">
+<h1>trackist projects</h1>
+<p>server-side trackist projects under permanent p-&lt;id&gt; links.
+agents create projects and propose pattern versions; oz accepts.</p>
+<p><a style="color:#8cf" href=/login>log in</a> · <a style="color:#8cf" href=/healthz>healthz</a></p></body>"""
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8141)
+    ap.add_argument("--db", default="trackist-projects.db")
+    ap.add_argument("--env", default="")
+    ap.add_argument("--root", default="")
+    a = ap.parse_args()
+    load_env(a.env)
+    CFG.update(db=a.db, channel=env("CHANNEL") or "dev",
+               secure=bool(env("SECURE")), public_base=env("PUBLIC_BASE") or "",
+               trackist_base=env("TRACKIST_BASE") or "https://trackist.casuconsulto.click")
+    init_db()
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), H)
+    srv.daemon_threads = True; srv.request_queue_size = 128
+    print("trackist-projects on", a.port, flush=True)
+    srv.serve_forever()
+
+if __name__ == "__main__": main()

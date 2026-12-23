@@ -1,0 +1,1 @@
+{"name": "trackist-projects", "type": "service", "tier": "external", "index": "README.md", "tests": "tests/", "interfaces": ["http-api"], "mcp": {"status": "covered", "endpoint": "https://mcp.casuconsulto.click/trackist"}}

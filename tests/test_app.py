@@ -1,0 +1,49 @@
+import hashlib, json, os, subprocess, sys, tempfile, time, unittest, urllib.request, urllib.error
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def req(method, path, body=None, headers=None):
+    r = urllib.request.Request("http://127.0.0.1:18141"+path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"content-type":"application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(r) as resp: return resp.status, json.load(resp), resp.headers
+    except urllib.error.HTTPError as e: return e.code, json.load(e), e.headers
+class T(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        env = {**os.environ, "CASU_UI_PASSCODE_HASH": hashlib.sha256(b"pw").hexdigest(),
+               "TRACKIST_PROJECTS_SECRET":"s", "TRACKIST_PROJECTS_AGENT_TOKEN":"tok"}
+        cls.p = subprocess.Popen([sys.executable, ROOT+"/server/app.py","--port","18141",
+            "--db", cls.tmp+"/t.db"], env=env, stdout=subprocess.DEVNULL)
+        for _ in range(50):
+            try:
+                if req("GET","/healthz")[0]==200: break
+            except Exception: time.sleep(0.1)
+    @classmethod
+    def tearDownClass(cls): cls.p.terminate()
+    def test_flow(self):
+        s,b,_ = req("POST","/api/projects",{"title":"x","song":{"patterns":[{}]}})
+        self.assertEqual(s,401)
+        s,b,_ = req("POST","/api/projects",{"title":"phonk","song":{"bpm":140,"patterns":[{"lines":{}}]}},
+                    {"authorization":"Bearer tok"})
+        self.assertEqual(s,201); pid=b["project"]["id"]
+        self.assertTrue(pid.startswith("p-")); self.assertIn("/player/"+pid, b["project"]["player_url"])
+        s,b,_ = req("GET",f"/api/projects/{pid}"); self.assertEqual(s,200)  # public read by id
+        s,b,_ = req("POST",f"/api/projects/{pid}/proposals",
+            {"title":"bass","payload":{"pattern_index":0,"pattern":{"lines":{"0":"C2"}}}},
+            {"authorization":"Bearer tok"})
+        self.assertEqual(s,201); prop=b["proposal"]["id"]
+        s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},{"authorization":"Bearer tok"})
+        self.assertEqual(s,403)  # agent cannot accept
+        # oz login
+        r = urllib.request.Request("http://127.0.0.1:18141/login", data=b"passcode=pw", method="POST")
+        class NoRedir(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*a,**k): return None
+        try: urllib.request.build_opener(NoRedir).open(r)
+        except urllib.error.HTTPError as e: cookie=e.headers["set-cookie"].split(";")[0]
+        s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},{"cookie":cookie})
+        self.assertEqual(s,200); self.assertEqual(b["project"]["version"],2)
+        self.assertEqual(b["project"]["song"]["patterns"][0]["lines"]["0"],"C2")
+        s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},{"cookie":cookie})
+        self.assertEqual(s,409)
+if __name__=="__main__": unittest.main()
