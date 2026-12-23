@@ -131,6 +131,16 @@ class H(BaseHTTPRequestHandler):
         if path == "/healthz":
             return self.send_json(200, {"ok": True, "service": "trackist-projects",
                 "channel": CFG.get("channel", "dev"), "auth_configured": auth_configured()})
+        if path == "/.deploy-token" or path.startswith("/assets/"):
+            fp = os.path.join(CFG.get("root",""), path.lstrip("/"))
+            if CFG.get("root") and os.path.isfile(fp) and os.path.abspath(fp).startswith(os.path.abspath(CFG["root"])):
+                ctype = {"png":"image/png","svg":"image/svg+xml"}.get(fp.rsplit(".",1)[-1],"text/plain")
+                body = open(fp,"rb").read()
+                self.send_response(200); self.send_header("content-type",ctype)
+                self.send_header("content-length",str(len(body)))
+                self.send_header("cache-control","no-store" if path=="/.deploy-token" else "public, max-age=3600")
+                self.end_headers(); self.wfile.write(body); return
+            return self.send_json(404, {"ok": False, "error": "not found"})
         if path == "/login" and method == "GET":
             return self.send_html(200, LOGIN)
         if path == "/login" and method == "POST":
@@ -238,6 +248,15 @@ LOGIN = """<!doctype html><title>trackist projects</title>
 <button>log in</button></form></body>"""
 INDEX = """<!doctype html><title>trackist projects</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
+<meta name=description content="server-side trackist projects under permanent p-id links; agents propose, oz accepts.">
+<meta property="og:title" content="trackist projects">
+<meta property="og:description" content="server-side trackist projects under permanent p-id links; agents propose, oz accepts.">
+<meta property="og:image" content="https://trackist-projects.dev.casuconsulto.click/assets/og.png">
+<meta property="og:image:alt" content="tracker pattern grid">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://trackist-projects.dev.casuconsulto.click/assets/og.png">
+<meta name="theme-color" content="#111418">
+<link rel="icon" href="/assets/favicon.svg">
 <body style="font-family:system-ui;background:#111418;color:#eee;padding:2rem">
 <h1>trackist projects</h1>
 <p>server-side trackist projects under permanent p-&lt;id&gt; links.
@@ -252,7 +271,7 @@ def main():
     ap.add_argument("--root", default="")
     a = ap.parse_args()
     load_env(a.env)
-    CFG.update(db=a.db, channel=env("CHANNEL") or "dev",
+    CFG.update(root=a.root, db=a.db, channel=env("CHANNEL") or "dev",
                secure=bool(env("SECURE")), public_base=env("PUBLIC_BASE") or "",
                trackist_base=env("TRACKIST_BASE") or "https://trackist.casuconsulto.click")
     init_db()
