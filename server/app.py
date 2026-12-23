@@ -16,6 +16,14 @@ MAX_PROJECTS = 200
 MAX_PENDING = 50
 CFG = {}
 RATE = {}
+# frontend origins allowed credentialed cross-origin reads/writes
+# (trackist editor/player on canonical + preview/dev hosts).
+CORS_ORIGINS = {
+    "https://trackist.casuconsulto.click",
+    "https://trackist.preview.casuconsulto.click",
+    "https://trackist.dev.casuconsulto.click",
+    "https://preview.casuconsulto.click",
+}
 
 def env(n): return os.environ.get("TRACKIST_PROJECTS_" + n)
 def load_env(path):
@@ -61,8 +69,12 @@ def cookie_ok(val):
         return int(exp) > now() and hmac.compare_digest(sig, want)
     except Exception: return False
 def cookie_header():
+    # SameSite=None;Secure when served over https so the
+    # credentialed cross-origin fetch from trackist hosts
+    # carries the session; plain-http local dev keeps Lax.
+    same = "SameSite=None; Secure" if CFG.get("secure") else "SameSite=Lax"
     return (f"trackist_projects_session={session_cookie()}; Path=/; HttpOnly; "
-            "SameSite=Lax; Max-Age=2592000" + ("; Secure" if CFG.get("secure") else ""))
+            f"{same}; Max-Age=2592000")
 def links(pid):
     base = CFG.get("trackist_base", "https://trackist.casuconsulto.click")
     return {"editor_url": f"{base}/{pid}", "player_url": f"{base}/player/{pid}",
@@ -82,13 +94,20 @@ def prop_dict(r):
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
+    def cors_headers(self):
+        origin = self.headers.get("origin", "")
+        if origin not in CORS_ORIGINS: return {}
+        return {"access-control-allow-origin": origin,
+                "access-control-allow-credentials": "true",
+                "vary": "Origin"}
     def send_json(self, code, obj, extra=None):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
         self.send_header("cache-control", "no-store")
-        for k, v in (extra or {}).items(): self.send_header(k, v)
+        for k, v in {**self.cors_headers(), **(extra or {})}.items():
+            self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
     def send_html(self, code, text, extra=None):
@@ -97,7 +116,8 @@ class H(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/html; charset=utf-8")
         self.send_header("content-length", str(len(body)))
         self.send_header("cache-control", "no-store")
-        for k, v in (extra or {}).items(): self.send_header(k, v)
+        for k, v in {**self.cors_headers(), **(extra or {})}.items():
+            self.send_header(k, v)
         self.end_headers(); self.wfile.write(body)
     def who(self):
         """'oz' session | 'agent' bearer | None"""
@@ -118,6 +138,20 @@ class H(BaseHTTPRequestHandler):
         if n > MAX_BODY: raise ValueError("body exceeds 512kb cap")
         raw = self.rfile.read(n) if n else b"{}"
         return json.loads(raw or b"{}")
+    def do_OPTIONS(self):
+        # CORS preflight: allowlisted origins only, no auth needed
+        # (browsers never send credentials on preflight).
+        hdrs = self.cors_headers()
+        if not hdrs:
+            return self.send_json(403, {"ok": False, "error": "origin not allowed"})
+        self.send_response(204)
+        for k, v in hdrs.items(): self.send_header(k, v)
+        self.send_header("access-control-allow-methods", "GET, POST, OPTIONS")
+        self.send_header("access-control-allow-headers",
+                         self.headers.get("access-control-request-headers", "content-type"))
+        self.send_header("access-control-max-age", "86400")
+        self.send_header("content-length", "0")
+        self.end_headers()
     def do_GET(self): self.route()
     def do_HEAD(self): self.route()
     def do_POST(self): self.route()
@@ -155,6 +189,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_html(401, LOGIN.replace("<!--err-->", "<p>wrong passcode</p>"))
         if path == "/":
             return self.send_html(200, INDEX)
+        if path == "/api/session" and method == "GET":
+            return self.send_json(200, {"ok": True, "who": self.who()})
         m = re.match(r"^/api/projects(?:/(p-[a-z0-9]+))?(?:/proposals(?:/(\d+)/(accept|reject))?)?$", path)
         if not m: return self.send_json(404, {"ok": False, "error": "not found"})
         pid, prop_id, action = m.group(1), m.group(2), m.group(3)

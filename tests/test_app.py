@@ -46,4 +46,36 @@ class T(unittest.TestCase):
         self.assertEqual(b["project"]["song"]["patterns"][0]["lines"]["0"],"C2")
         s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},{"cookie":cookie})
         self.assertEqual(s,409)
+    def test_cors_and_session(self):
+        good="https://trackist.preview.casuconsulto.click"
+        s,b,h=req("GET","/api/session",headers={"origin":good})
+        self.assertEqual(s,200); self.assertIsNone(b["who"])
+        self.assertEqual(h.get("access-control-allow-origin"),good)
+        self.assertEqual(h.get("access-control-allow-credentials"),"true")
+        self.assertEqual(h.get("vary"),"Origin")
+        s,b,h=req("GET","/api/session",headers={"origin":"https://evil.example","authorization":"Bearer tok"})
+        self.assertEqual(b["who"],"agent")
+        self.assertIsNone(h.get("access-control-allow-origin"))
+        # preflight: allowlisted 204 + methods, others 403
+        def raw(method,headers):
+            r=urllib.request.Request("http://127.0.0.1:18141/api/projects/p-x/proposals/1/accept",
+                method=method,headers=headers)
+            try:
+                with urllib.request.urlopen(r) as resp: return resp.status,resp.headers
+            except urllib.error.HTTPError as e: return e.code,e.headers
+        s,h=raw("OPTIONS",{"origin":good,"access-control-request-method":"POST",
+                           "access-control-request-headers":"content-type"})
+        self.assertEqual(s,204)
+        self.assertEqual(h.get("access-control-allow-origin"),good)
+        self.assertIn("POST",h.get("access-control-allow-methods"))
+        s,h=raw("OPTIONS",{"origin":"https://evil.example"})
+        self.assertEqual(s,403); self.assertIsNone(h.get("access-control-allow-origin"))
+        # oz session reports who=oz
+        r=urllib.request.Request("http://127.0.0.1:18141/login",data=b"passcode=pw",method="POST")
+        class NoRedir(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*a,**k): return None
+        try: urllib.request.build_opener(NoRedir).open(r)
+        except urllib.error.HTTPError as e: cookie=e.headers["set-cookie"].split(";")[0]
+        s,b,h=req("GET","/api/session",headers={"origin":good,"cookie":cookie})
+        self.assertEqual(b["who"],"oz")
 if __name__=="__main__": unittest.main()

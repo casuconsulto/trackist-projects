@@ -8,9 +8,11 @@ accepts or rejects; agent writes never overwrite the accepted grid,
 and every accept is a new version, not an edit in place.
 
 live (preview): https://trackist-projects.dev.casuconsulto.click/
-canonical flip is oz's call. frontend load of `p-<id>` in trackist
-itself is the named next slice; the api read by id is the truth
-until then.
+canonical flip is oz's call. trackist loads `p-<id>` links
+(editor + player, preview first): it fetches the accepted grid,
+converts the json to a song (generated synth saw voices — json
+carries no sample audio yet), and shows pending proposals with
+oz-only accept/reject when logged in.
 
 ## api
 
@@ -22,7 +24,12 @@ until then.
 - `GET /api/projects/<p-id>/proposals`
 - `POST .../proposals/<n>/accept|reject` — oz passcode session only,
   never the agent token, no mcp accept tool
+- `GET /api/session` — `{who: oz|agent|null}` for ui gating
 - `GET /healthz`
+
+cors: credentialed cross-origin from the trackist hosts
+(canonical, `trackist.preview`, `trackist.dev`, `preview`)
+only, with preflight.
 
 caps: 512kb body, 200 projects, 50 pending proposals per project,
 write rate limit. fails closed when auth is unconfigured.
