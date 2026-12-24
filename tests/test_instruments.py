@@ -155,6 +155,78 @@ class T(unittest.TestCase):
         self.assertEqual(b["project"]["song"]["bpm"], 99)
         s, b, _ = self.propose(pid, {"patch": {"meta": {"bpm": 1}}}, base_version="x")
         self.assertEqual(s, 400)
+    # --- templates ---
+    def template_song(self, notes=False):
+        song = json.loads(json.dumps(SONG))
+        song["template"] = True
+        song["templateNotes"] = "acid skeleton, a minor"
+        if not notes:
+            song["patterns"] = [{"name": "intro", "length": 16, "lines": {}},
+                                {"name": "verse", "length": 16, "lines": {}}]
+        return song
+    def test_template_warnings_on_create(self):
+        b = self.create(self.template_song(), "acid template")
+        self.assertEqual(b["warnings"], [])  # template, no notes: clean
+        self.assertIsNone(b["project"]["derived_from"])
+        b = self.create(self.template_song(notes=True), "demo template")
+        self.assertEqual([w["code"] for w in b["warnings"]], ["template-has-notes"])
+        empty = json.loads(json.dumps(SONG)); empty["patterns"] = [{"name": "x", "lines": {}}]
+        b = self.create(empty, "empty")
+        self.assertEqual([w["code"] for w in b["warnings"]], ["empty-song"])
+        b = self.create(SONG, "with notes")
+        self.assertEqual(b["warnings"], [])
+        for w in b["warnings"]:
+            self.assertIn("code", w); self.assertIn("message", w)
+    def test_instantiate_template(self):
+        tpl = self.create(self.template_song(), "acid template")["project"]
+        s, b, _ = req("POST", "/api/projects", {"from_template": tpl["id"]}, AGENT)
+        self.assertEqual(s, 201, b)
+        proj = b["project"]
+        self.assertEqual(proj["derived_from"], tpl["id"])
+        self.assertEqual(proj["song"]["derived_from"], tpl["id"])
+        self.assertNotIn("template", proj["song"])
+        self.assertEqual(proj["title"], "acid template")  # defaults to template title
+        self.assertEqual(proj["song"]["instruments"], SONG["instruments"])
+        self.assertEqual(b["warnings"], [])  # empty is the point of instantiate
+        s, b, _ = req("POST", "/api/projects",
+                      {"from_template": tpl["id"], "title": "my acid"}, AGENT)
+        self.assertEqual(s, 201)
+        self.assertEqual(b["project"]["title"], "my acid")
+        self.assertEqual(b["project"]["song"]["title"], "my acid")
+        # template itself untouched
+        s, b, _ = req("GET", f"/api/projects/{tpl['id']}")
+        self.assertEqual(b["project"]["version"], 1)
+        self.assertIs(b["project"]["song"]["template"], True)
+        # errors
+        s, b, _ = req("POST", "/api/projects", {"from_template": "p-0123456789abcdef"}, AGENT)
+        self.assertEqual(s, 404)
+        s, b, _ = req("POST", "/api/projects", {"from_template": "bogus"}, AGENT)
+        self.assertEqual(s, 404)
+        plain = self.create(SONG, "not a template")["project"]["id"]
+        s, b, _ = req("POST", "/api/projects", {"from_template": plain}, AGENT)
+        self.assertEqual(s, 400)
+        s, b, _ = req("POST", "/api/projects", {"from_template": tpl["id"]})
+        self.assertEqual(s, 401)
+    def test_templates_list(self):
+        tpl = self.create(self.template_song(), "listed template")["project"]
+        s, b, _ = req("GET", "/api/templates")  # public read
+        self.assertEqual(s, 200, b)
+        mine = [t for t in b["templates"] if t["id"] == tpl["id"]]
+        self.assertEqual(len(mine), 1)
+        t = mine[0]
+        self.assertEqual(t["title"], "listed template")
+        self.assertEqual(t["bpm"], 132); self.assertEqual(t["lpb"], 4)
+        self.assertEqual(t["templateNotes"], "acid skeleton, a minor")
+        self.assertEqual(t["instruments"],
+                         [{"name": "kit", "kind": "synth", "engine": "drum"},
+                          {"name": "bass", "kind": "synth", "engine": "subtractive"}])
+        self.assertEqual(t["tracks"], ["drums", "bass"])
+        self.assertEqual(t["sections"], ["intro", "verse"])
+        self.assertIn("/"+tpl["id"], t["editor_url"])
+        self.assertIn("/player/"+tpl["id"], t["player_url"])
+        plain = self.create(SONG, "unlisted")["project"]["id"]
+        s, b, _ = req("GET", "/api/templates")
+        self.assertNotIn(plain, [t["id"] for t in b["templates"]])
 class Migration(unittest.TestCase):
     def test_legacy_db_backfills(self):
         tmp = tempfile.mkdtemp(); dbp = tmp+"/legacy.db"
@@ -183,6 +255,8 @@ class Migration(unittest.TestCase):
             s, b, _ = req("GET", f"/api/projects/{pid}/proposals", port=18145)
             self.assertEqual(s, 200, b)
             self.assertEqual(b["proposals"][0]["base_version"], 3)  # backfilled
+            s, b, _ = req("GET", f"/api/projects/{pid}", port=18145)
+            self.assertIsNone(b["project"]["derived_from"])
             oz = oz_cookie(18145)
             s, b, _ = req("POST", f"/api/projects/{pid}/proposals/1/accept", {}, oz, port=18145)
             self.assertEqual(s, 200, b)  # no surprise stale 409 for legacy rows

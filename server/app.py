@@ -68,6 +68,14 @@ def init_db():
         c.execute("""UPDATE proposals SET base_version=
           (SELECT version FROM projects WHERE projects.id=proposals.project_id)
           WHERE base_version IS NULL""")
+        # derived_from: template a project was instantiated from.
+        jcols = {r[1] for r in c.execute("PRAGMA table_info(projects)")}
+        if "derived_from" not in jcols:
+            c.execute("ALTER TABLE projects ADD COLUMN derived_from TEXT")
+        for r in c.execute("SELECT id, song FROM projects WHERE derived_from IS NULL"):
+            try: src = json.loads(r["song"]).get("derived_from")
+            except Exception: src = None
+            if src: c.execute("UPDATE projects SET derived_from=? WHERE id=?", (src, r["id"]))
 def session_cookie():
     exp = str(now() + 30 * 86400)
     sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
@@ -91,11 +99,75 @@ def links(pid):
     return {"editor_url": f"{base}/{pid}", "player_url": f"{base}/player/{pid}",
             "api_url": f"{CFG.get('public_base','')}/api/projects/{pid}"}
 def proj_dict(r, full=True):
+    try: derived = r["derived_from"]
+    except (IndexError, KeyError): derived = None
     d = {"id": r["id"], "title": r["title"], "version": r["version"],
          "created_by": r["created_by"], "created_at": r["created_at"],
-         "updated_at": r["updated_at"], **links(r["id"])}
-    if full: d["song"] = json.loads(r["song"])
+         "updated_at": r["updated_at"], "derived_from": derived,
+         **links(r["id"])}
+    if full:
+        d["song"] = json.loads(r["song"])
+        if d["derived_from"] is None:
+            d["derived_from"] = d["song"].get("derived_from")
     return d
+def _line_has_notes(line):
+    if isinstance(line, str): return bool(line.strip()) and line.strip() not in ("---", "OFF")
+    if isinstance(line, list): return any(_line_has_notes(x) for x in line)
+    if isinstance(line, dict):
+        if isinstance(line.get("notes"), list) and line["notes"]: return True
+        n = line.get("note")
+        return n is not None and str(n).strip() not in ("", "---", "OFF")
+    return False
+def song_has_notes(song):
+    """any note in any pattern, across the loose pattern shapes
+    (lines dict|list, per-track lines, string lines)."""
+    for pat in song.get("patterns") or []:
+        if not isinstance(pat, dict): continue
+        holders = [pat] + [t for t in pat.get("tracks") or [] if isinstance(t, dict)]
+        for h in holders:
+            lines = h.get("lines")
+            vals = list(lines.values()) if isinstance(lines, dict) else lines
+            if isinstance(vals, list) and any(_line_has_notes(l) for l in vals):
+                return True
+    return False
+def template_warnings(song):
+    """[{code, message}] — a template with notes is a demo song;
+    a non-template with no notes probably wants the flag."""
+    if not isinstance(song, dict): return []
+    notes = song_has_notes(song)
+    if song.get("template") is True and notes:
+        return [{"code": "template-has-notes",
+                 "message": "template song contains notes; it reads as a demo song"}]
+    if song.get("template") is not True and not notes:
+        return [{"code": "empty-song",
+                 "message": "song has no notes; set template:true if it is a template"}]
+    return []
+def template_summary(r):
+    song = json.loads(r["song"])
+    pats = song.get("patterns") or []
+    sections = []
+    for e in song.get("sequence") or []:
+        idx = e.get("pattern") if isinstance(e, dict) else e
+        if isinstance(e, dict) and e.get("name"): sections.append(str(e["name"]))
+        elif isinstance(idx, int) and 0 <= idx < len(pats) and isinstance(pats[idx], dict):
+            sections.append(str(pats[idx].get("name") or f"pattern {idx + 1:02d}"))
+        elif isinstance(e, str): sections.append(e)
+        else: sections.append(str(idx))
+    instruments = []
+    for inst in song.get("instruments") or []:
+        if isinstance(inst, dict):
+            s = {"name": str(inst.get("name") or ""),
+                 "kind": inst.get("kind") or "synth"}
+            if inst.get("engine"): s["engine"] = inst["engine"]
+            instruments.append(s)
+        else: instruments.append({"name": str(inst), "kind": "synth"})
+    tracks = [str(t.get("name") or "") if isinstance(t, dict) else str(t)
+              for t in song.get("tracks") or []]
+    lk = links(r["id"])
+    return {"id": r["id"], "title": r["title"], "bpm": song.get("bpm"),
+            "lpb": song.get("lpb"), "templateNotes": song.get("templateNotes"),
+            "instruments": instruments, "tracks": tracks, "sections": sections,
+            "editor_url": lk["editor_url"], "player_url": lk["player_url"]}
 def prop_dict(r):
     try: base = r["base_version"]
     except (IndexError, KeyError): base = None
@@ -263,6 +335,18 @@ class H(BaseHTTPRequestHandler):
             return self.send_html(200, INDEX)
         if path == "/api/session" and method == "GET":
             return self.send_json(200, {"ok": True, "who": self.who()})
+        if path == "/api/templates":
+            if method != "GET":
+                return self.send_json(405, {"ok": False, "error": "method not allowed"})
+            with db() as c:
+                rows = c.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            templates = []
+            for r in rows:
+                try:
+                    if json.loads(r["song"]).get("template") is True:
+                        templates.append(template_summary(r))
+                except Exception: pass
+            return self.send_json(200, {"ok": True, "templates": templates})
         m = re.match(r"^/api/projects(?:/(p-[a-z0-9]+))?(?:/proposals(?:/(\d+)/(accept|reject))?)?$", path)
         if not m: return self.send_json(404, {"ok": False, "error": "not found"})
         pid, prop_id, action = m.group(1), m.group(2), m.group(3)
@@ -280,17 +364,37 @@ class H(BaseHTTPRequestHandler):
                 if c.execute("SELECT COUNT(*) FROM projects").fetchone()[0] >= MAX_PROJECTS:
                     return self.send_json(429, {"ok": False, "error": "project cap"})
                 data = self.body_json()
-                song = data.get("song") or data.get("pattern") or {}
-                if not isinstance(song, dict): return self.send_json(400, {"ok": False, "error": "song object required"})
-                title = str(data.get("title") or song.get("title") or "untitled")[:200]
+                warnings = []
+                if data.get("from_template"):
+                    # instantiate: copy the template song, clear
+                    # the flag, record derived_from. the template
+                    # itself is never edited by instantiation.
+                    src_id = str(data["from_template"])
+                    src = c.execute("SELECT * FROM projects WHERE id=?", (src_id,)).fetchone() \
+                        if PID.match(src_id) else None
+                    if not src: return self.send_json(404, {"ok": False, "error": "unknown template"})
+                    song = json.loads(src["song"])
+                    if song.get("template") is not True:
+                        return self.send_json(400, {"ok": False, "error": "source project is not a template"})
+                    song.pop("template", None)
+                    song["derived_from"] = src_id
+                    title = str(data.get("title") or src["title"])[:200]
+                    song["title"] = title
+                else:
+                    song = data.get("song") or data.get("pattern") or {}
+                    if not isinstance(song, dict): return self.send_json(400, {"ok": False, "error": "song object required"})
+                    title = str(data.get("title") or song.get("title") or "untitled")[:200]
+                    warnings = template_warnings(song)
                 pid = "p-" + secrets.token_hex(10)
                 t = now()
-                c.execute("INSERT INTO projects VALUES (?,?,?,?,?,?,?)",
-                          (pid, title, json.dumps(song), 1, who, t, t))
+                c.execute("INSERT INTO projects(id,title,song,version,created_by,created_at,updated_at,derived_from)"
+                          " VALUES (?,?,?,?,?,?,?,?)",
+                          (pid, title, json.dumps(song), 1, who, t, t, song.get("derived_from")))
                 c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
                           (pid, 1, json.dumps(song), who, t))
                 row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-                return self.send_json(201, {"ok": True, "project": proj_dict(row)})
+                return self.send_json(201, {"ok": True, "project": proj_dict(row),
+                                            "warnings": warnings})
             if not PID.match(pid or ""):
                 return self.send_json(400, {"ok": False, "error": "bad project id"})
             row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
@@ -316,6 +420,10 @@ class H(BaseHTTPRequestHandler):
                     try: payload, warnings = clean_patch(payload)
                     except ValueError as e:
                         return self.send_json(400, {"ok": False, "error": str(e)})
+                try:
+                    resulting, _ = apply_payload(json.loads(row["song"]), payload)
+                    warnings += template_warnings(resulting)
+                except Exception: pass
                 base_version = data.get("base_version", row["version"])
                 if isinstance(base_version, bool) or not isinstance(base_version, int) or base_version < 1:
                     return self.send_json(400, {"ok": False, "error": "base_version must be a positive integer"})
@@ -352,17 +460,20 @@ class H(BaseHTTPRequestHandler):
                     song, title = apply_payload(json.loads(row["song"]), payload)
                     v = row["version"] + 1
                     if title is not None:
-                        c.execute("UPDATE projects SET song=?, title=?, version=?, updated_at=? WHERE id=?",
-                                  (json.dumps(song), title, v, now(), pid))
+                        c.execute("UPDATE projects SET song=?, title=?, version=?, updated_at=?, derived_from=? WHERE id=?",
+                                  (json.dumps(song), title, v, now(), song.get("derived_from"), pid))
                     else:
-                        c.execute("UPDATE projects SET song=?, version=?, updated_at=? WHERE id=?",
-                                  (json.dumps(song), v, now(), pid))
+                        c.execute("UPDATE projects SET song=?, version=?, updated_at=?, derived_from=? WHERE id=?",
+                                  (json.dumps(song), v, now(), song.get("derived_from"), pid))
                     c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
                               (pid, v, json.dumps(song), "oz-accept:" + pr["author"], now()))
                     c.execute("UPDATE proposals SET status='accepted', decided_at=? WHERE id=?", (now(), prop_id))
                 pr = c.execute("SELECT * FROM proposals WHERE id=?", (prop_id,)).fetchone()
                 row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-                return self.send_json(200, {"ok": True, "proposal": prop_dict(pr), "project": proj_dict(row)})
+                return self.send_json(200, {"ok": True, "proposal": prop_dict(pr),
+                    "project": proj_dict(row),
+                    "warnings": template_warnings(json.loads(row["song"]))
+                                if action == "accept" else []})
             return self.send_json(405, {"ok": False, "error": "method not allowed"})
 
 LOGIN = """<!doctype html><title>trackist projects</title>
