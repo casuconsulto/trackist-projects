@@ -109,6 +109,14 @@ the frontend engines change.
   (`{patch:{instruments}}` or `{patch:{instrumentPool}}`), oz a
   direct new version; response carries `pool_id`/`pad_note` when
   they named the target
+- `POST /api/projects/<p-id>/save` {song, base_version} —
+  editor save-back, oz passcode session only (agent bearer
+  refused: agents propose); direct new version, 409
+  `stale_base_version` when base_version is not current.
+  song structure validated like create: note `column` 0..11,
+  track `noteColumns` 1..12, group/parent rules (parent must
+  be a group, no nesting, parent must exist) reject named on
+  create, proposal (tracks/patterns sections), and save
 - `GET /api/assets/<sha256>` — public read by hash, immutable
   cache (server-rendered assets only; uploads are a later phase)
 - `GET /api/session` — `{who: oz|agent|null}` for ui gating

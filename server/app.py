@@ -244,6 +244,87 @@ def pool_errors(song):
                 errors.append(f"{label} ({name}): dangling pool "
                               f"reference: {ref}")
     return errors
+def structure_errors(song):
+    """named note-column / track-group structural problems in a
+    song about to be stored (jobs 2+3): note column out of
+    range, track noteColumns out of range, parent that is not
+    a group, nested groups, missing parent. the frontend
+    converter normalizes contiguity and warns/widens; storage
+    refuses only what cannot be interpreted."""
+    if not isinstance(song, dict): return []
+    errors = []
+    tracks = song.get("tracks")
+    if tracks is not None and not isinstance(tracks, list):
+        return ["tracks must be a list"]
+    tracks = tracks or []
+    group_names = {}
+    for i, track in enumerate(tracks):
+        if not isinstance(track, dict):
+            errors.append(f"track {i} must be an object")
+            continue
+        name = track.get("name") or f"track {i}"
+        cols = track.get("noteColumns")
+        if cols is not None:
+            if isinstance(cols, bool) or not isinstance(cols, int) \
+                    or cols < 1 or cols > 12:
+                errors.append(
+                    f'track "{name}": noteColumns must be an '
+                    f"integer 1..12, got {cols!r}")
+        if track.get("group") is True:
+            if name in group_names:
+                errors.append(f'duplicate group name: "{name}"')
+            group_names[name] = i
+            if track.get("parent") is not None or \
+                    track.get("parentIndex") is not None:
+                errors.append(
+                    f'group "{name}" cannot have a parent — '
+                    "groups do not nest")
+    for i, track in enumerate(tracks):
+        if not isinstance(track, dict) or track.get("group") is True:
+            continue
+        name = track.get("name") or f"track {i}"
+        parent_index = track.get("parentIndex")
+        parent_name = track.get("parent")
+        if parent_index is not None:
+            if isinstance(parent_index, bool) or \
+                    not isinstance(parent_index, int) or \
+                    parent_index < 0 or parent_index >= len(tracks):
+                errors.append(
+                    f'track "{name}": parentIndex {parent_index!r} '
+                    "does not name a track")
+            elif not (isinstance(tracks[parent_index], dict) and
+                      tracks[parent_index].get("group") is True):
+                errors.append(
+                    f'track "{name}": parentIndex {parent_index} '
+                    "is not a group track")
+        elif parent_name is not None:
+            if parent_name not in group_names:
+                errors.append(
+                    f'track "{name}": parent group '
+                    f'"{parent_name}" does not exist')
+    def walk_notes(node, where):
+        if isinstance(node, dict):
+            notes = node.get("notes")
+            if isinstance(notes, list):
+                for note in notes:
+                    if isinstance(note, dict) and \
+                            "column" in note:
+                        col = note["column"]
+                        if isinstance(col, bool) or \
+                                not isinstance(col, int) or \
+                                col < 0 or col > 11:
+                            errors.append(
+                                f"{where}: note column must be "
+                                f"an integer 0..11, got {col!r}")
+            for key, value in node.items():
+                if key != "notes":
+                    walk_notes(value, where)
+        elif isinstance(node, list):
+            for value in node:
+                walk_notes(value, where)
+    for pi, pattern in enumerate(song.get("patterns") or []):
+        walk_notes(pattern, f"pattern {pi}")
+    return errors
 # --- bake-instrument (phase 1d) -------------------------------------
 # render via node subprocess running the vendored frontend engines
 # (server/vendor/synth-gen.js + interop/wav-helper.js, refreshed by
@@ -795,6 +876,67 @@ class H(BaseHTTPRequestHandler):
             row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
             return self.send_json(200, {"ok": True, "project": proj_dict(row),
                 "asset": asset, "instrument": entry, "warnings": [], **extra})
+    def save_project(self, pid, method):
+        """editor save-back (job 3): oz session writes a direct
+        new version of a p- project. the agent path stays
+        proposals — a bearer token is refused here. base_version
+        must match the current version; a stale base refuses
+        named instead of overwriting."""
+        if method != "POST":
+            return self.send_json(405, {"ok": False,
+                "error": "method not allowed"})
+        if not auth_configured():
+            return self.send_json(503, {"ok": False,
+                "error": "auth unconfigured"})
+        who = self.who()
+        if who != "oz":
+            return self.send_json(403, {"ok": False,
+                "error": "save-back is oz-session only; "
+                         "agents propose"})
+        if not self.rate_ok("write:" + who):
+            return self.send_json(429, {"ok": False,
+                "error": "rate limit"})
+        data = self.body_json()
+        song = data.get("song")
+        if not isinstance(song, dict):
+            return self.send_json(400, {"ok": False,
+                "error": "song object required"})
+        base_version = data.get("base_version")
+        if isinstance(base_version, bool) or \
+                not isinstance(base_version, int) or \
+                base_version < 1:
+            return self.send_json(400, {"ok": False,
+                "error": "base_version must be a positive integer"})
+        errs = pool_errors(song) + structure_errors(song)
+        if errs:
+            return self.send_json(400, {"ok": False,
+                "error": "; ".join(errs), "errors": errs})
+        with db() as c:
+            row = c.execute("SELECT * FROM projects WHERE id=?",
+                            (pid,)).fetchone()
+            if not row:
+                return self.send_json(404, {"ok": False,
+                    "error": "unknown project"})
+            if base_version != row["version"]:
+                return self.send_json(409, {"ok": False,
+                    "error": "stale_base_version",
+                    "base_version": base_version,
+                    "current_version": row["version"]})
+            warnings = process_song_bake_true(c, who, song) \
+                + template_warnings(song)
+            title = str(song.get("title") or row["title"])[:200]
+            v = row["version"] + 1
+            c.execute("UPDATE projects SET song=?, title=?, "
+                      "version=?, updated_at=?, derived_from=? "
+                      "WHERE id=?",
+                      (json.dumps(song), title, v, now(),
+                       song.get("derived_from"), pid))
+            c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
+                      (pid, v, json.dumps(song), "oz-save", now()))
+            row = c.execute("SELECT * FROM projects WHERE id=?",
+                            (pid,)).fetchone()
+            return self.send_json(200, {"ok": True,
+                "project": proj_dict(row), "warnings": warnings})
     def route(self):
         try: self._route()
         except (BrokenPipeError, ConnectionResetError): pass
@@ -883,6 +1025,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True, "templates": templates})
         bm = re.match(r"^/api/projects/(p-[a-z0-9]+)/bake-instrument$", path)
         if bm: return self.bake_instrument(bm.group(1), method)
+        sm = re.match(r"^/api/projects/(p-[a-z0-9]+)/save$", path)
+        if sm: return self.save_project(sm.group(1), method)
         m = re.match(r"^/api/projects(?:/(p-[a-z0-9]+))?(?:/proposals(?:/(\d+)/(accept|reject))?)?$", path)
         if not m: return self.send_json(404, {"ok": False, "error": "not found"})
         pid, prop_id, action = m.group(1), m.group(2), m.group(3)
@@ -920,7 +1064,7 @@ class H(BaseHTTPRequestHandler):
                 else:
                     song = data.get("song") or data.get("pattern") or {}
                     if not isinstance(song, dict): return self.send_json(400, {"ok": False, "error": "song object required"})
-                    errs = pool_errors(song)
+                    errs = pool_errors(song) + structure_errors(song)
                     if errs:
                         return self.send_json(400, {"ok": False,
                             "error": "; ".join(errs), "errors": errs})
@@ -970,12 +1114,20 @@ class H(BaseHTTPRequestHandler):
                 touches_pool = any(
                     k in (payload.get("patch") or payload)
                     for k in ("instruments", "instrumentPool"))
+                touches_structure = any(
+                    k in (payload.get("patch") or payload)
+                    for k in ("tracks", "patterns")) or \
+                    "patch" not in payload
                 resulting = None
                 try:
                     resulting, _ = apply_payload(json.loads(row["song"]), payload)
                 except Exception: pass
-                if touches_pool and isinstance(resulting, dict):
-                    errs = pool_errors(resulting)
+                if isinstance(resulting, dict) and \
+                        (touches_pool or touches_structure):
+                    errs = (pool_errors(resulting) if touches_pool
+                            else []) + \
+                        (structure_errors(resulting)
+                         if touches_structure else [])
                     if errs:
                         return self.send_json(400, {"ok": False,
                             "error": "; ".join(errs), "errors": errs})
