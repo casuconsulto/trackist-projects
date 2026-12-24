@@ -206,13 +206,25 @@ def fetch_schema():
     if SCHEMA_CACHE["data"] is not None and SCHEMA_CACHE["url"] == url \
             and now() - SCHEMA_CACHE["at"] < 600:
         return SCHEMA_CACHE["data"]
-    try:
-        with urllib.request.urlopen(url, timeout=10) as r:
-            data = json.loads(r.read(2 * 1024 * 1024))
-    except Exception as e:
+    # canonical first; preview fallback while the schema bundle
+    # is preview-only pre-flip (self-healing once canonical
+    # publishes it — canonical success wins).
+    urls = [url]
+    if "trackist.preview" not in url:
+        urls.append("https://trackist.preview.casuconsulto.click"
+                    "/instrument-schema.json")
+    last = None
+    for u in urls:
+        try:
+            with urllib.request.urlopen(u, timeout=10) as r:
+                data = json.loads(r.read(2 * 1024 * 1024))
+            break
+        except Exception as e:
+            last = e
+    else:
         if SCHEMA_CACHE["data"] is not None and SCHEMA_CACHE["url"] == url:
             return SCHEMA_CACHE["data"]  # stale beats unavailable
-        raise BakeError(f"instrument schema unavailable: {e}")
+        raise BakeError(f"instrument schema unavailable: {last}")
     SCHEMA_CACHE.update(url=url, at=now(), data=data)
     return data
 def resolve_preset(preset_id):
