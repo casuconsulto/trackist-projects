@@ -78,4 +78,15 @@ class T(unittest.TestCase):
         except urllib.error.HTTPError as e: cookie=e.headers["set-cookie"].split(";")[0]
         s,b,h=req("GET","/api/session",headers={"origin":good,"cookie":cookie})
         self.assertEqual(b["who"],"oz")
+    def test_unread_body_does_not_garble_next_request(self):
+        # dec 23 flip verify: early 401 returns must drain the
+        # body or the pooled upstream connection 501s next time.
+        import http.client
+        c=http.client.HTTPConnection("127.0.0.1",18141)
+        c.request("POST","/api/projects",json.dumps({"title":"x","song":{}}),
+                  {"content-type":"application/json"})
+        r=c.getresponse(); self.assertEqual(r.status,401); r.read()
+        c.request("GET","/api/session")
+        r=c.getresponse(); self.assertEqual(r.status,200)
+        self.assertIsNone(json.load(r)["who"]); c.close()
 if __name__=="__main__": unittest.main()

@@ -135,10 +135,9 @@ class H(BaseHTTPRequestHandler):
         if len(hits) >= limit: RATE[key] = hits; return False
         hits.append(t); RATE[key] = hits; return True
     def body_json(self):
-        n = int(self.headers.get("content-length") or 0)
-        if n > MAX_BODY: raise ValueError("body exceeds 512kb cap")
-        raw = self.rfile.read(n) if n else b"{}"
-        return json.loads(raw or b"{}")
+        raw = getattr(self, "_raw", b"") or b"{}"
+        if len(raw) > MAX_BODY: raise ValueError("body exceeds 512kb cap")
+        return json.loads(raw)
     def do_OPTIONS(self):
         # CORS preflight: allowlisted origins only, no auth needed
         # (browsers never send credentials on preflight).
@@ -161,6 +160,15 @@ class H(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError): pass
         except Exception as e: self.send_json(500, {"ok": False, "error": str(e)})
     def _route(self):
+        # drain the request body up front (dec 23 flip verify):
+        # early 401/403 returns that never read it left bytes on
+        # the pooled caddy->backend connection, garbling the next
+        # request into a 501. oversize: close, body_json 500s.
+        self._raw = b""
+        if self.command == "POST":
+            n = int(self.headers.get("content-length") or 0)
+            if n > MAX_BODY: self.close_connection = True
+            self._raw = self.rfile.read(min(n, MAX_BODY + 1)) if n else b""
         u = urllib.parse.urlparse(self.path)
         path, method = u.path.rstrip("/") or "/", self.command
         if path == "/healthz":
@@ -180,8 +188,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_html(200, LOGIN)
         if path == "/login" and method == "POST":
             if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
-            n = int(self.headers.get("content-length") or 0)
-            form = urllib.parse.parse_qs(self.rfile.read(n).decode())
+            form = urllib.parse.parse_qs(self._raw.decode())
             given = hashlib.sha256((form.get("passcode", [""])[0]).encode()).hexdigest()
             if hmac.compare_digest(given, os.environ["CASU_UI_PASSCODE_HASH"]):
                 self.send_response(303); self.send_header("location", "/")
