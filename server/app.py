@@ -190,13 +190,23 @@ ENGINES = ("drum", "subtractive", "additive", "fm", "basic", "sfxr")
 MAX_BAKE_DURATION = 10.0
 MAX_BAKES_PER_REQUEST = 32
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+def _render_dir():
+    # repo layout: render.mjs beside app.py. deployed layout:
+    # driver stages server/render.mjs + server/vendor into dist/
+    # while app.py sits at the service root.
+    for cand in (SERVER_DIR, os.path.join(SERVER_DIR, "dist", "server"),
+                 os.path.join(SERVER_DIR, "dist")):
+        if os.path.isfile(os.path.join(cand, "render.mjs")):
+            return cand
+    return SERVER_DIR
+RENDER_DIR = _render_dir()
 SCHEMA_CACHE = {"url": None, "at": 0, "data": None}
 class BakeError(Exception): pass
 def _vendor_hash():
     h = hashlib.sha256()
     for rel in ("vendor/synth-gen.js", "vendor/interop/wav-helper.js",
                 "render.mjs"):
-        try: h.update(open(os.path.join(SERVER_DIR, rel), "rb").read())
+        try: h.update(open(os.path.join(RENDER_DIR, rel), "rb").read())
         except OSError: pass
     return h.hexdigest()
 VENDOR_HASH = _vendor_hash()
@@ -270,7 +280,7 @@ def render_wav(engine, flat):
     node = os.environ.get("TRACKIST_PROJECTS_NODE") or shutil.which("node")
     if not node: raise BakeError("node not available on server")
     try:
-        p = subprocess.run([node, os.path.join(SERVER_DIR, "render.mjs")],
+        p = subprocess.run([node, os.path.join(RENDER_DIR, "render.mjs")],
             input=json.dumps({"engine": engine, "params": flat}).encode(),
             capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
