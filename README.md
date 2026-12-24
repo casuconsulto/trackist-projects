@@ -9,13 +9,13 @@ and every accept is a new version, not an edit in place.
 
 part of trackist, not its own canonical subdomain (oz ruling
 2026-12-23). public api under the trackist host:
-preview https://trackist.preview.casuconsulto.click/api/projects/*
-(preview-server proxies here), canonical
-trackist.casuconsulto.click/api/projects/* staged in the registry
-caddy snippet, un-deployed — flip is oz's call.
+canonical https://trackist.casuconsulto.click/api/projects/*
+(caddy proxies here; flipped 2026-12-23), preview
+https://trackist.preview.casuconsulto.click/api/projects/*
+(preview-server proxies here).
 trackist-projects.dev.casuconsulto.click stays the dev backend /
 direct host. trackist loads `p-<id>` links
-(editor + player, preview first): it fetches the accepted grid,
+(editor + player): it fetches the accepted grid,
 converts the json to a song (generated synth saw voices — json
 carries no sample audio yet), and shows pending proposals with
 oz-only accept/reject when logged in.

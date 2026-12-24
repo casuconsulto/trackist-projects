@@ -69,10 +69,11 @@ def cookie_ok(val):
         return int(exp) > now() and hmac.compare_digest(sig, want)
     except Exception: return False
 def cookie_header():
-    # SameSite=None;Secure when served over https so the
-    # credentialed cross-origin fetch from trackist hosts
-    # carries the session; plain-http local dev keeps Lax.
-    same = "SameSite=None; Secure" if CFG.get("secure") else "SameSite=Lax"
+    # SameSite=Lax (tightened dec 23 canonical flip): the
+    # frontend fetches same-origin on canonical + preview
+    # hosts, so no cross-site cookie carriage is needed;
+    # Secure added when served over https.
+    same = "SameSite=Lax; Secure" if CFG.get("secure") else "SameSite=Lax"
     return (f"trackist_projects_session={session_cookie()}; Path=/; HttpOnly; "
             f"{same}; Max-Age=2592000")
 def links(pid):
@@ -287,10 +288,10 @@ INDEX = """<!doctype html><title>trackist projects</title>
 <meta name=description content="server-side trackist projects under permanent p-id links; agents propose, oz accepts.">
 <meta property="og:title" content="trackist projects">
 <meta property="og:description" content="server-side trackist projects under permanent p-id links; agents propose, oz accepts.">
-<meta property="og:image" content="https://trackist-projects.dev.casuconsulto.click/assets/og.png">
+<meta property="og:image" content="https://trackist.casuconsulto.click/assets/og-image.png">
 <meta property="og:image:alt" content="tracker pattern grid">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="https://trackist-projects.dev.casuconsulto.click/assets/og.png">
+<meta name="twitter:image" content="https://trackist.casuconsulto.click/assets/og-image.png">
 <meta name="theme-color" content="#111418">
 <link rel="icon" href="/assets/favicon.svg">
 <body style="font-family:system-ui;background:#111418;color:#eee;padding:2rem">
