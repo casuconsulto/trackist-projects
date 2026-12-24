@@ -29,10 +29,20 @@ patterns, sequence. instrument entries are synth
 subtractive, additive, fm, basic, sfxr), sample
 (`{kind:"sample", asset:"sha256:<hex>", baseNote, loop, ...}`), or
 meta (`{kind:"meta", children, mapping}` — kit/layer/split over
-other instruments). the backend stores the json opaquely; param
-validation lives in casu-mcp and the frontend converter, both
-reading the published `instrument-schema.json` on the trackist
-host.
+other instruments). meta children are sub-instruments in a shared
+pool: `instrumentPool[]` holds full instrument definitions (same
+shapes, meta included for nesting) each with a stable string
+`id`, and mapping pads/layers/zones reference them as
+`child: "<pool-id>"`. two metas can share a sub-instrument;
+pool entries have no instrument number and cannot be written
+into pattern columns. legacy `children`/integer child references
+into `instruments[]` stay accepted. the backend stores the json
+opaquely except pool structure: a write touching
+instruments/instrumentPool that would store a pool entry without
+a stable string id, a duplicate id, or a dangling pool reference
+rejects 400 named. param validation lives in casu-mcp and the
+frontend converter, both reading the published
+`instrument-schema.json` on the trackist host.
 
 a template is a project whose song carries `"template": true`
 (preformed instruments/tracks/structure, no notes, optional
@@ -52,10 +62,15 @@ reversible and identical params hit the existing asset instead of
 re-rendering. preset params resolve from `instrument-schema.json`
 (env `TRACKIST_SCHEMA_URL`, cached 10 minutes); there is no preset
 table in python. an agent bake lands as a proposal; an oz-session
-bake applies directly as a new version. an instrument entry with
-`"bake": true` in a create/propose payload renders before storing;
-a failed render keeps the synth entry and returns a `bake-failed`
-warning.
+bake applies directly as a new version. a pool sub-instrument
+bakes in place in `instrumentPool` (`{pool_id}`), and a meta kit
+pad bakes its child in place (`{instrument_index, pad_note}` —
+pool child by id or legacy child index); the baked sample entry
+keeps the pool `id`, so meta references never dangle. an
+instrument entry with `"bake": true` in a create/propose payload
+renders before storing, in `instruments` and `instrumentPool`
+alike; a failed render keeps the synth entry and returns a
+`bake-failed` warning.
 
 vendoring drift is the named risk: `tools/refresh-vendor.sh`
 re-copies the engines from the frontend repo with a provenance
@@ -70,13 +85,14 @@ the frontend engines change.
 - `POST /api/projects` {from_template: "p-<id>", title?} —
   instantiate a template; 404 unknown, 400 non-template source
 - `GET /api/templates` — public template summaries (instruments,
-  tracks, sections)
+  instrumentPool, tracks, sections)
 - `GET /api/projects/<p-id>` — public read by unguessable id
 - `GET /api/projects` — authed list
 - `POST /api/projects/<p-id>/proposals` {title, payload, rationale,
   base_version?} — payload is a full song, a `{pattern_index,
   pattern}` patch, or a section patch
-  `{patch:{instruments|tracks|patterns|sequence|meta}}` that merges
+  `{patch:{instruments|instrumentPool|tracks|patterns|sequence|meta}}`
+  that merges
   into the current song on accept. `base_version` defaults to the
   current version; accepting a stale proposal is 409
   `stale_base_version` unless the accept body carries
@@ -85,9 +101,14 @@ the frontend engines change.
 - `POST .../proposals/<n>/accept|reject` — oz passcode session only,
   never the agent token, no mcp accept tool
 - `POST /api/projects/<p-id>/bake-instrument` {instrument_index} |
+  {instrument_index, pad_note} (meta kit pad child, in place) |
+  {pool_id} (pool sub-instrument, in place in instrumentPool) |
   {preset} | {engine, params, settings, name?}, optional
-  replace_index/note/duration (<=10s, 44100hz) — agent gets a
-  proposal, oz a direct new version
+  replace_index (preset/engine/instrument_index only) /
+  note/duration (<=10s, 44100hz) — agent gets a proposal
+  (`{patch:{instruments}}` or `{patch:{instrumentPool}}`), oz a
+  direct new version; response carries `pool_id`/`pad_note` when
+  they named the target
 - `GET /api/assets/<sha256>` — public read by hash, immutable
   cache (server-rendered assets only; uploads are a later phase)
 - `GET /api/session` — `{who: oz|agent|null}` for ui gating

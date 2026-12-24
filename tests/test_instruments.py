@@ -24,7 +24,8 @@ class SchemaH(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body))); self.end_headers()
         self.wfile.write(body)
-def req(method, path, body=None, headers=None, port=PORT):
+def req(method, path, body=None, headers=None, port=None):
+    port = PORT if port is None else port
     r = urllib.request.Request(f"http://127.0.0.1:{port}"+path, method=method,
         data=json.dumps(body).encode() if body is not None else None,
         headers={"content-type": "application/json", **(headers or {})})
@@ -38,7 +39,8 @@ def req(method, path, body=None, headers=None, port=PORT):
         try: return e.code, json.loads(raw), e.headers
         except Exception: return e.code, raw, e.headers
 AGENT = {"authorization": "Bearer tok"}
-def oz_cookie(port=PORT):
+def oz_cookie(port=None):
+    port = PORT if port is None else port
     r = urllib.request.Request(f"http://127.0.0.1:{port}/login",
                                data=b"passcode=pw", method="POST")
     class NoRedir(urllib.request.HTTPRedirectHandler):
@@ -73,13 +75,18 @@ class T(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
-        cls.schema_srv = ThreadingHTTPServer(("127.0.0.1", SCHEMA_PORT), SchemaH)
-        threading.Thread(target=cls.schema_srv.serve_forever, daemon=True).start()
+        try:
+            cls.schema_srv = ThreadingHTTPServer(("127.0.0.1", SCHEMA_PORT), SchemaH)
+            threading.Thread(target=cls.schema_srv.serve_forever, daemon=True).start()
+        except OSError:
+            cls.schema_srv = None
         cls.p = start_server(PORT, cls.tmp+"/t.db")
         cls.oz = oz_cookie()
     @classmethod
     def tearDownClass(cls):
-        cls.p.terminate(); cls.schema_srv.shutdown()
+        cls.p.terminate()
+        if cls.schema_srv:
+            cls.schema_srv.shutdown(); cls.schema_srv.server_close()
     def create(self, song=None, title="acid test"):
         s, b, _ = req("POST", "/api/projects",
                       {"title": title, "song": song if song is not None else SONG}, AGENT)
@@ -368,6 +375,254 @@ class T(unittest.TestCase):
         self.assertEqual(s, 404)
         s, b, _ = req("POST", "/api/assets", {"x": 1}, AGENT)  # no upload route (phase 2)
         self.assertEqual(s, 404)
+
+class PoolT(unittest.TestCase):
+    """pool tests on their own server/port: the write rate limit
+    is per-process and the main class already runs near it."""
+    @classmethod
+    def setUpClass(cls):
+        global PORT
+        PORT = 18146
+        cls.tmp = tempfile.mkdtemp()
+        try:
+            cls.schema_srv = ThreadingHTTPServer(("127.0.0.1", SCHEMA_PORT), SchemaH)
+            threading.Thread(target=cls.schema_srv.serve_forever, daemon=True).start()
+        except OSError:
+            cls.schema_srv = None  # main class schema server still up
+        cls.p = start_server(PORT, cls.tmp+"/pool.db")
+        cls.oz = oz_cookie()
+    @classmethod
+    def tearDownClass(cls):
+        global PORT
+        cls.p.terminate()
+        if cls.schema_srv:
+            cls.schema_srv.shutdown(); cls.schema_srv.server_close()
+        PORT = 18143
+    def create(self, song=None, title="pool test"):
+        s, b, _ = req("POST", "/api/projects",
+                      {"title": title, "song": song if song is not None else SONG}, AGENT)
+        self.assertEqual(s, 201, b)
+        return b
+    def propose(self, pid, payload, **kw):
+        return req("POST", f"/api/projects/{pid}/proposals",
+                   {"title": "p", "payload": payload, **kw}, AGENT)
+    def accept(self, pid, prop, body=None):
+        return req("POST", f"/api/projects/{pid}/proposals/{prop}/accept",
+                   body if body is not None else {}, self.oz)
+    def bake(self, pid, body, headers=AGENT):
+        return req("POST", f"/api/projects/{pid}/bake-instrument", body, headers)
+    # --- sub-instruments: the pool ---
+    def pool_song(self, template=False):
+        song = {"schema": "trackist-project-song/1", "title": "pool test",
+          "bpm": 132, "lpb": 4,
+          "tracks": [{"name": "drums", "defaultInstrument": 0},
+                     {"name": "bass", "defaultInstrument": 1}],
+          "instruments": [
+            {"name": "acid kit", "kind": "meta", "children": ["kick", "snare"],
+             "mapping": {"type": "kit", "pads": [
+                 {"note": "C-4", "child": "kick"},
+                 {"note": "D-4", "child": "snare"}]}},
+            {"name": "phonk kit", "kind": "meta", "children": ["snare"],
+             "mapping": {"type": "kit", "pads": [
+                 {"note": "C-4", "child": "snare"}]}},
+            {"name": "bass", "kind": "synth", "engine": "subtractive",
+             "params": {"cutoff": 650}, "settings": {"osc1Type": "saw"}}],
+          "instrumentPool": [
+            {"id": "kick", "name": "kick", "kind": "synth", "engine": "drum",
+             "params": {"basePitch": 48}, "settings": {"model": "kick"}},
+            {"id": "snare", "name": "snare", "kind": "synth", "engine": "drum",
+             "params": {}, "settings": {"model": "snare"}}],
+          "patterns": [{"name": "intro", "length": 16,
+                        "lines": {"0": {"notes": [
+                            {"note": "C-4", "instrument": 0, "track": 0}]}}}],
+          "sequence": [{"pattern": 0}]}
+        if template:
+            song["template"] = True
+            song["templateNotes"] = "pool kit skeleton"
+            song["patterns"] = [{"name": "intro", "length": 16, "lines": {}}]
+        return song
+    def test_pool_form_create_and_template_summary(self):
+        b = self.create(self.pool_song(), "pool song")
+        self.assertEqual(b["warnings"], [])
+        self.assertEqual([e["id"] for e in b["project"]["song"]["instrumentPool"]],
+                         ["kick", "snare"])
+        tpl = self.create(self.pool_song(template=True), "pool template")
+        self.assertEqual(tpl["warnings"], [])  # no false template warnings
+        s, b, _ = req("GET", "/api/templates")
+        mine = [t for t in b["templates"] if t["id"] == tpl["project"]["id"]]
+        self.assertEqual(len(mine), 1)
+        t = mine[0]
+        self.assertEqual([i["name"] for i in t["instruments"]],
+                         ["acid kit", "phonk kit", "bass"])
+        self.assertEqual(t["instrumentPool"],
+                         [{"name": "kick", "kind": "synth", "engine": "drum",
+                           "id": "kick"},
+                          {"name": "snare", "kind": "synth", "engine": "drum",
+                           "id": "snare"}])
+        # instantiate keeps the pool
+        s, b, _ = req("POST", "/api/projects",
+                      {"from_template": tpl["project"]["id"]}, AGENT)
+        self.assertEqual(s, 201, b)
+        self.assertEqual(len(b["project"]["song"]["instrumentPool"]), 2)
+    def test_patch_instrument_pool_merge_on_accept(self):
+        pid = self.create(self.pool_song())["project"]["id"]
+        new_pool = [{"id": "kick", "name": "kick", "kind": "synth",
+                     "engine": "drum", "params": {"basePitch": 40},
+                     "settings": {"model": "kick"}},
+                    {"id": "snare", "name": "snare", "kind": "synth",
+                     "engine": "drum", "params": {},
+                     "settings": {"model": "snare"}},
+                    {"id": "hat", "name": "hat", "kind": "synth",
+                     "engine": "drum", "params": {},
+                     "settings": {"model": "hihat-closed"}}]
+        s, b, _ = self.propose(pid, {"patch": {"instrumentPool": new_pool}})
+        self.assertEqual(s, 201, b)
+        s, b, _ = self.accept(pid, b["proposal"]["id"])
+        self.assertEqual(s, 200, b)
+        song = b["project"]["song"]
+        self.assertEqual(song["instrumentPool"], new_pool)
+        self.assertEqual(song["instruments"], self.pool_song()["instruments"])
+        self.assertEqual(song["patterns"], self.pool_song()["patterns"])
+        s, b, _ = self.propose(pid, {"patch": {"instrumentPool": "nope"}})
+        self.assertEqual(s, 400); self.assertIn("instrumentPool", b["error"])
+    def test_pool_dangling_and_id_errors_rejected_named(self):
+        song = self.pool_song()
+        song["instruments"][0]["mapping"]["pads"][0]["child"] = "ghost"
+        s, b, _ = req("POST", "/api/projects",
+                      {"title": "dangling", "song": song}, AGENT)
+        self.assertEqual(s, 400, b)
+        self.assertIn("dangling pool reference: ghost", b["error"])
+        song = self.pool_song()
+        del song["instrumentPool"][0]["id"]
+        s, b, _ = req("POST", "/api/projects",
+                      {"title": "no id", "song": song}, AGENT)
+        self.assertEqual(s, 400); self.assertIn("stable string id", b["error"])
+        song = self.pool_song()
+        song["instrumentPool"][1]["id"] = "kick"
+        s, b, _ = req("POST", "/api/projects",
+                      {"title": "dup", "song": song}, AGENT)
+        self.assertEqual(s, 400)
+        self.assertIn("duplicate pool instrument id: kick", b["error"])
+        # proposal patch that would dangle is rejected too
+        pid = self.create(self.pool_song())["project"]["id"]
+        s, b, _ = self.propose(pid, {"patch": {"instrumentPool": [
+            {"id": "kick", "name": "kick", "kind": "synth", "engine": "drum",
+             "params": {}, "settings": {"model": "kick"}}]}})
+        self.assertEqual(s, 400, b)
+        self.assertIn("dangling pool reference: snare", b["error"])
+    def test_bake_pool_id_agent_proposal_then_accept(self):
+        pid = self.create(self.pool_song())["project"]["id"]
+        s, b, _ = self.bake(pid, {"pool_id": "kick"})
+        self.assertEqual(s, 201, b)
+        self.assertEqual(b["pool_id"], "kick")
+        entry = b["instrument"]
+        self.assertEqual(entry["kind"], "sample")
+        self.assertEqual(entry["id"], "kick")  # id rides into the sample
+        self.assertEqual(entry["name"], "kick")
+        payload = b["proposal"]["payload"]
+        self.assertEqual(list(payload["patch"]), ["instrumentPool"])
+        stored = payload["patch"]["instrumentPool"]
+        self.assertEqual(stored[0]["kind"], "sample")
+        self.assertEqual(stored[0]["id"], "kick")
+        self.assertEqual(stored[1]["kind"], "synth")  # snare untouched
+        # accepted song untouched until oz accepts
+        s, b2, _ = req("GET", f"/api/projects/{pid}")
+        self.assertEqual(b2["project"]["song"]["instrumentPool"][0]["kind"],
+                         "synth")
+        s, b, _ = self.accept(pid, b["proposal"]["id"])
+        self.assertEqual(s, 200, b)
+        song = b["project"]["song"]
+        self.assertEqual(song["instrumentPool"][0]["kind"], "sample")
+        self.assertEqual(song["instrumentPool"][0]["id"], "kick")
+        self.assertEqual(song["instruments"], self.pool_song()["instruments"])
+    def test_bake_pool_id_oz_direct_and_errors(self):
+        pid = self.create(self.pool_song())["project"]["id"]
+        s, b, _ = self.bake(pid, {"pool_id": "snare"}, self.oz)
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["project"]["version"], 2)
+        pool = b["project"]["song"]["instrumentPool"]
+        self.assertEqual(pool[1]["kind"], "sample")
+        self.assertEqual(pool[1]["id"], "snare")
+        for body in ({"pool_id": "ghost"},
+                     {"pool_id": 3},
+                     {"pool_id": "kick", "instrument_index": 0},
+                     {"pool_id": "kick", "replace_index": 0},
+                     {"pad_note": "C-4"}):
+            s, b, _ = self.bake(pid, body)
+            self.assertEqual(s, 400, (body, b))
+            self.assertIn("error", b)
+        s, b, _ = self.bake(pid, {"pool_id": "ghost"})
+        self.assertIn("unknown pool instrument id: ghost", b["error"])
+    def test_bake_meta_pad_pool_child(self):
+        pid = self.create(self.pool_song())["project"]["id"]
+        s, b, _ = self.bake(pid, {"instrument_index": 0, "pad_note": "D-4"})
+        self.assertEqual(s, 201, b)
+        self.assertEqual(b["pool_id"], "snare")
+        self.assertEqual(b["pad_note"], "D-4")
+        self.assertEqual(b["instrument"]["id"], "snare")
+        stored = b["proposal"]["payload"]["patch"]["instrumentPool"]
+        self.assertEqual(stored[1]["kind"], "sample")
+        self.assertEqual(stored[0]["kind"], "synth")
+        # note names normalize: c#4-style spellings of the same pad
+        s, b, _ = self.bake(pid, {"instrument_index": 1, "pad_note": "C-4"},
+                            self.oz)
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["project"]["song"]["instrumentPool"][1]["kind"],
+                         "sample")
+        for body, frag in (({"instrument_index": 0, "pad_note": "E-4"},
+                            "no pad for note E-4"),
+                           ({"instrument_index": 2, "pad_note": "C-4"},
+                            "needs a meta"),
+                           ({"instrument_index": 0, "pad_note": "H-9"},
+                            "bad note")):
+            s, b, _ = self.bake(pid, body)
+            self.assertEqual(s, 400, (body, b))
+            self.assertIn(frag, b["error"])
+    def test_bake_meta_pad_legacy_child_index(self):
+        song = json.loads(json.dumps(SONG))
+        song["instruments"].append(
+            {"name": "kitmeta", "kind": "meta", "children": [0],
+             "mapping": {"type": "kit",
+                         "pads": [{"note": "C-4", "child": 0}]}})
+        pid = self.create(song)["project"]["id"]
+        s, b, _ = self.bake(pid, {"instrument_index": 2, "pad_note": "C-4"})
+        self.assertEqual(s, 201, b)
+        self.assertNotIn("pool_id", b)
+        stored = b["proposal"]["payload"]["patch"]["instruments"]
+        self.assertEqual(stored[0]["kind"], "sample")
+        self.assertEqual(stored[2]["kind"], "meta")
+    def test_bake_true_in_pool_create_and_patch(self):
+        song = self.pool_song()
+        song["instrumentPool"][0]["bake"] = True
+        b = self.create(song, "pool bake true")
+        entry = b["project"]["song"]["instrumentPool"][0]
+        self.assertEqual(entry["kind"], "sample")
+        self.assertEqual(entry["id"], "kick")
+        self.assertNotIn("bake", entry)
+        self.assertEqual([w for w in b["warnings"]
+                          if w["code"] == "bake-failed"], [])
+        pid = b["project"]["id"]
+        pool = self.pool_song()["instrumentPool"]
+        pool[1] = {"id": "snare", "name": "snare", "kind": "synth",
+                   "preset": "test-kick", "bake": True}
+        s, b, _ = self.propose(pid, {"patch": {"instrumentPool": pool}})
+        self.assertEqual(s, 201, b)
+        stored = b["proposal"]["payload"]["patch"]["instrumentPool"][1]
+        self.assertEqual(stored["kind"], "sample")
+        self.assertEqual(stored["id"], "snare")
+        # failed pool bake keeps the synth entry + named warning
+        song = self.pool_song()
+        song["instrumentPool"][0] = {"id": "kick", "name": "kick",
+            "kind": "synth", "engine": "bogus", "params": {},
+            "settings": {}, "bake": True}
+        b = self.create(song, "pool bake fails")
+        entry = b["project"]["song"]["instrumentPool"][0]
+        self.assertEqual(entry["kind"], "synth")
+        self.assertEqual(entry["id"], "kick")
+        msgs = [w["message"] for w in b["warnings"]
+                if w["code"] == "bake-failed"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("pool instrument 0 (kick)", msgs[0])
 class Vendor(unittest.TestCase):
     def test_vendored_copies_match_provenance_hash(self):
         for rel in ("server/vendor/synth-gen.js",

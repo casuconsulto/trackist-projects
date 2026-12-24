@@ -166,21 +166,84 @@ def template_summary(r):
             sections.append(str(pats[idx].get("name") or f"pattern {idx + 1:02d}"))
         elif isinstance(e, str): sections.append(e)
         else: sections.append(str(idx))
-    instruments = []
-    for inst in song.get("instruments") or []:
+    def inst_summary(inst):
         if isinstance(inst, dict):
             s = {"name": str(inst.get("name") or ""),
                  "kind": inst.get("kind") or "synth"}
             if inst.get("engine"): s["engine"] = inst["engine"]
-            instruments.append(s)
-        else: instruments.append({"name": str(inst), "kind": "synth"})
+            if inst.get("id"): s["id"] = inst["id"]
+            return s
+        return {"name": str(inst), "kind": "synth"}
+    instruments = [inst_summary(i) for i in song.get("instruments") or []]
+    # pool-form songs keep the kit in instruments and its
+    # sub-instruments in instrumentPool; the summary names
+    # both so a pool-form template does not read as kit-only.
+    pool = [inst_summary(i) for i in song.get("instrumentPool") or []]
     tracks = [str(t.get("name") or "") if isinstance(t, dict) else str(t)
               for t in song.get("tracks") or []]
     lk = links(r["id"])
     return {"id": r["id"], "title": r["title"], "bpm": song.get("bpm"),
             "lpb": song.get("lpb"), "templateNotes": song.get("templateNotes"),
-            "instruments": instruments, "tracks": tracks, "sections": sections,
+            "instruments": instruments, "instrumentPool": pool,
+            "tracks": tracks, "sections": sections,
             "editor_url": lk["editor_url"], "player_url": lk["player_url"]}
+# --- sub-instruments: the pool --------------------------------------
+# song json gains instrumentPool[]: full instrument definitions
+# (synth/sample/meta, same shapes as instruments[]) each with a
+# stable string id. meta mapping pads/layers/zones and children
+# reference pool ids as child: "<pool-id>"; legacy integer child
+# references into instruments[] stay accepted. the backend stores
+# songs opaquely except where it must resolve a reference itself
+# (bake) or a write would store a dangling pool reference —
+# those reject named. param validation stays in casu-mcp.
+def _meta_child_refs(entry):
+    """child references of a meta entry: children list plus
+    mapping pads/layers/zones, ints (legacy) and pool-id strings."""
+    refs = []
+    if not isinstance(entry, dict) or entry.get("kind") != "meta":
+        return refs
+    for ch in entry.get("children") or []:
+        refs.append(ch)
+    mapping = entry.get("mapping")
+    if isinstance(mapping, dict):
+        for group in ("pads", "layers", "zones"):
+            for item in mapping.get(group) or []:
+                if isinstance(item, dict) and "child" in item:
+                    refs.append(item["child"])
+    return refs
+def pool_errors(song):
+    """named structural pool problems in a song about to be
+    stored: pool entries without a stable string id, duplicate
+    ids, and meta references to pool ids that do not exist
+    (dangling pool references). legacy integer child references
+    are not checked here (opaque storage; casu-mcp validates)."""
+    if not isinstance(song, dict): return []
+    errors, seen = [], set()
+    pool = song.get("instrumentPool")
+    if pool is not None and not isinstance(pool, list):
+        return ["instrumentPool must be a list"]
+    for i, entry in enumerate(pool or []):
+        if not isinstance(entry, dict):
+            errors.append(f"instrumentPool entry {i} must be an object")
+            continue
+        pid_ = entry.get("id")
+        if not isinstance(pid_, str) or not pid_:
+            errors.append(f"instrumentPool entry {i} "
+                          f"({entry.get('name') or 'unnamed'}) has no "
+                          "stable string id")
+        elif pid_ in seen:
+            errors.append(f"duplicate pool instrument id: {pid_}")
+        else:
+            seen.add(pid_)
+    holders = [("instrument", e) for e in song.get("instruments") or []] + \
+              [("pool instrument", e) for e in pool or []]
+    for label, entry in holders:
+        for ref in _meta_child_refs(entry):
+            if isinstance(ref, str) and ref not in seen:
+                name = entry.get("name") or "unnamed"
+                errors.append(f"{label} ({name}): dangling pool "
+                              f"reference: {ref}")
+    return errors
 # --- bake-instrument (phase 1d) -------------------------------------
 # render via node subprocess running the vendored frontend engines
 # (server/vendor/synth-gen.js + interop/wav-helper.js, refreshed by
@@ -259,6 +322,10 @@ def parse_note(note):
     else: raise BakeError(f"bad note: {note}")
     if not 0 <= v <= 119: raise BakeError(f"note out of range: {note}")
     return v
+def _pad_note_value(note):
+    """pad note -> int, or None when unparseable (pad lookup)."""
+    try: return parse_note(note)
+    except BakeError: return None
 def asset_dir():
     return os.path.join(os.path.dirname(os.path.abspath(CFG["db"])), "assets")
 def asset_path(sha): return os.path.join(asset_dir(), sha + ".wav")
@@ -368,30 +435,42 @@ def resolve_synth_spec(entry, overrides=None):
     if not engine:
         raise BakeError("no engine or preset to bake")
     return engine, params, settings, preset_id, preset_name
-def process_bake_true(c, who, instruments):
+def process_bake_true(c, who, instruments, label="instrument", state=None):
     """bake:true synth entries render before store; a failed render
     keeps the synth entry + a bake-failed warning. mutates the list
-    in place, returns warnings."""
-    warnings, baked = [], 0
+    in place, returns warnings. label names the list in warnings
+    ("instrument" / "pool instrument"); state shares the per-request
+    bake cap across instruments + instrumentPool. a baked pool entry
+    keeps its stable id, so meta references to it never dangle."""
+    warnings = []
+    state = state if state is not None else {"baked": 0}
     if not isinstance(instruments, list): return warnings
     for i, entry in enumerate(instruments):
         if not isinstance(entry, dict) or entry.get("bake") is not True: continue
-        name = str(entry.get("name") or f"instrument {i}")
+        name = str(entry.get("name") or f"{label} {i}")
         try:
             if entry.get("kind") not in (None, "synth"):
                 raise BakeError(f"cannot bake kind {entry.get('kind')}")
-            if baked >= MAX_BAKES_PER_REQUEST:
+            if state["baked"] >= MAX_BAKES_PER_REQUEST:
                 raise BakeError(f"bake cap ({MAX_BAKES_PER_REQUEST} per request)")
             engine, params, settings, preset_id, _ = resolve_synth_spec(entry)
             new_entry, _ = bake_entry(c, who, name, engine, params, settings,
                 preset_id=preset_id, volume=entry.get("volume"),
                 panning=entry.get("panning"))
-            instruments[i] = new_entry; baked += 1
+            if isinstance(entry.get("id"), str):
+                new_entry["id"] = entry["id"]
+            instruments[i] = new_entry; state["baked"] += 1
         except BakeError as e:
             entry.pop("bake", None)
             warnings.append({"code": "bake-failed",
-                "message": f"instrument {i} ({name}): {e}; kept as synth entry"})
+                "message": f"{label} {i} ({name}): {e}; kept as synth entry"})
     return warnings
+def process_song_bake_true(c, who, song):
+    """bake:true across instruments + instrumentPool, one cap."""
+    state = {"baked": 0}
+    return process_bake_true(c, who, song.get("instruments"), state=state) + \
+        process_bake_true(c, who, song.get("instrumentPool"),
+                          label="pool instrument", state=state)
 def prop_dict(r):
     try: base = r["base_version"]
     except (IndexError, KeyError): base = None
@@ -399,10 +478,12 @@ def prop_dict(r):
             "payload": json.loads(r["payload"]), "rationale": r["rationale"],
             "author": r["author"], "status": r["status"], "base_version": base,
             "created_at": r["created_at"], "decided_at": r["decided_at"]}
-# proposal patch payloads: {patch:{instruments|tracks|patterns|
-# sequence|meta}} replaces named sections wholesale on accept,
-# merging into the then-current song. meta is the scalar header.
-PATCH_SECTIONS = ("instruments", "tracks", "patterns", "sequence")
+# proposal patch payloads: {patch:{instruments|instrumentPool|
+# tracks|patterns|sequence|meta}} replaces named sections
+# wholesale on accept, merging into the then-current song.
+# meta is the scalar header.
+PATCH_SECTIONS = ("instruments", "instrumentPool", "tracks",
+                  "patterns", "sequence")
 META_KEYS = ("title", "bpm", "lpb", "template", "templateNotes")
 def clean_patch(payload):
     """validate a {patch:{...}} payload -> (cleaned payload, warnings).
@@ -518,7 +599,14 @@ class H(BaseHTTPRequestHandler):
     def bake_instrument(self, pid, method):
         """POST /api/projects/<id>/bake-instrument — render a synth
         instrument server-side into a sample entry. agent bake lands
-        as a proposal; oz bake applies directly as a new version."""
+        as a proposal; oz bake applies directly as a new version.
+        sources (exactly one): {instrument_index} an instruments[]
+        entry; {instrument_index, pad_note} a meta kit pad's child
+        (pool sub by id, or legacy child index, baked in place);
+        {pool_id} a sub-instrument baked in place in
+        instrumentPool[] (its id rides into the sample entry, so
+        meta references never dangle); {preset} / {engine, params,
+        settings} a new entry appended, or at replace_index."""
         if method != "POST":
             return self.send_json(405, {"ok": False, "error": "method not allowed"})
         if not auth_configured():
@@ -539,34 +627,133 @@ class H(BaseHTTPRequestHandler):
             if not row: return self.send_json(404, {"ok": False, "error": "unknown project"})
             song = json.loads(row["song"])
             instruments = list(song.get("instruments") or [])
+            pool = list(song.get("instrumentPool") or [])
             def bad_index(v):
                 return isinstance(v, bool) or not isinstance(v, int) \
                     or not 0 <= v < len(instruments)
+            # target: ("instruments", index) | ("instrumentPool", pool
+            # index) | (None, None) append to instruments.
+            target_section, target = "instruments", None
+            pool_id = pad_note = None
             try:
-                if "instrument_index" in data:
+                sources = [k for k in ("instrument_index", "pool_id",
+                                       "preset", "engine") if data.get(k) is not None]
+                if len(sources) != 1:
+                    return self.send_json(400, {"ok": False,
+                        "error": "give exactly one of instrument_index, "
+                                 "pool_id, preset, engine"})
+                if data.get("pad_note") is not None \
+                        and "instrument_index" not in data:
+                    return self.send_json(400, {"ok": False,
+                        "error": "pad_note requires instrument_index "
+                                 "(the meta kit instrument)"})
+                if data.get("pool_id") is not None:
+                    pool_id = data["pool_id"]
+                    if not isinstance(pool_id, str) or not pool_id:
+                        return self.send_json(400, {"ok": False,
+                            "error": f"pool_id must be a pool instrument id string: {pool_id!r}"})
+                    hits = [j for j, e in enumerate(pool)
+                            if isinstance(e, dict) and e.get("id") == pool_id]
+                    if not hits:
+                        return self.send_json(400, {"ok": False,
+                            "error": f"unknown pool instrument id: {pool_id}"})
+                    if "replace_index" in data:
+                        return self.send_json(400, {"ok": False,
+                            "error": "replace_index does not apply to a "
+                                     "pool_id bake (baked in place in "
+                                     "instrumentPool)"})
+                    target_section, target = "instrumentPool", hits[0]
+                    src = pool[target] if isinstance(pool[target], dict) else {}
+                    if src.get("kind") not in (None, "synth"):
+                        return self.send_json(400, {"ok": False,
+                            "error": f"cannot bake kind {src.get('kind')} "
+                                     f"(pool instrument {pool_id})"})
+                    engine, params, settings, preset_id, preset_name = \
+                        resolve_synth_spec(src)
+                    name = data.get("name") or src.get("name") or preset_name
+                    volume, panning = src.get("volume"), src.get("panning")
+                elif "instrument_index" in data:
                     i = data["instrument_index"]
                     if bad_index(i):
                         return self.send_json(400, {"ok": False,
                             "error": f"instrument_index out of range: {i}"})
                     src = instruments[i] if isinstance(instruments[i], dict) else {}
-                    if src.get("kind") not in (None, "synth"):
-                        return self.send_json(400, {"ok": False,
-                            "error": f"cannot bake kind {src.get('kind')}"})
+                    if data.get("pad_note") is not None:
+                        pad_note = data["pad_note"]
+                        if src.get("kind") != "meta":
+                            return self.send_json(400, {"ok": False,
+                                "error": f"pad_note bake needs a meta "
+                                         f"instrument; instrument {i} is "
+                                         f"kind {src.get('kind')}"})
+                        if "replace_index" in data:
+                            return self.send_json(400, {"ok": False,
+                                "error": "replace_index does not apply to "
+                                         "a pad_note bake (the pad child "
+                                         "is baked in place)"})
+                        mapping = src.get("mapping") \
+                            if isinstance(src.get("mapping"), dict) else {}
+                        pads = [p for p in mapping.get("pads") or []
+                                if isinstance(p, dict)]
+                        want = parse_note(pad_note)
+                        pad = next((p for p in pads
+                                    if _pad_note_value(p.get("note")) == want),
+                                   None)
+                        if pad is None:
+                            have = ", ".join(str(p.get("note")) for p in pads)
+                            return self.send_json(400, {"ok": False,
+                                "error": f"meta instrument {i} has no pad "
+                                         f"for note {pad_note} (pads: {have})"})
+                        child = pad.get("child")
+                        if isinstance(child, str):
+                            pool_id = child
+                            hits = [j for j, e in enumerate(pool)
+                                    if isinstance(e, dict)
+                                    and e.get("id") == child]
+                            if not hits:
+                                return self.send_json(400, {"ok": False,
+                                    "error": f"pad {pad_note} references "
+                                             f"unknown pool instrument "
+                                             f"id: {child} (dangling pool "
+                                             "reference)"})
+                            target_section, target = "instrumentPool", hits[0]
+                            src = pool[target]
+                        elif isinstance(child, int) \
+                                and not isinstance(child, bool):
+                            if bad_index(child):
+                                return self.send_json(400, {"ok": False,
+                                    "error": f"pad {pad_note} references "
+                                             f"child instrument {child}, "
+                                             f"which does not exist "
+                                             f"({len(instruments)} instruments)"})
+                            target_section, target = "instruments", child
+                            src = instruments[child] \
+                                if isinstance(instruments[child], dict) else {}
+                        else:
+                            return self.send_json(400, {"ok": False,
+                                "error": f"pad {pad_note} child {child!r} is "
+                                         "neither a pool instrument id "
+                                         "nor an instrument index"})
+                        if src.get("kind") not in (None, "synth"):
+                            return self.send_json(400, {"ok": False,
+                                "error": f"cannot bake kind {src.get('kind')} "
+                                         f"(pad {pad_note} child)"})
+                    else:
+                        if src.get("kind") not in (None, "synth"):
+                            return self.send_json(400, {"ok": False,
+                                "error": f"cannot bake kind {src.get('kind')}"})
+                        target = data.get("replace_index", i)
                     engine, params, settings, preset_id, preset_name = \
                         resolve_synth_spec(src)
                     name = data.get("name") or src.get("name") or preset_name
                     volume, panning = src.get("volume"), src.get("panning")
-                    target = data.get("replace_index", i)
-                elif data.get("preset") or data.get("engine"):
+                else:  # preset / engine: new entry
                     engine, params, settings, preset_id, preset_name = \
                         resolve_synth_spec({}, overrides=data)
                     name = data.get("name") or preset_name
                     volume, panning = data.get("volume"), data.get("panning")
                     target = data.get("replace_index")
-                else:
-                    return self.send_json(400, {"ok": False,
-                        "error": "instrument_index, preset, or engine required"})
-                if target is not None and bad_index(target):
+                if target_section == "instruments" and target is not None \
+                        and bad_index(target):
                     return self.send_json(400, {"ok": False,
                         "error": f"replace_index out of range: {target}"})
                 entry, asset = bake_entry(c, who, name, engine, params, settings,
@@ -575,9 +762,15 @@ class H(BaseHTTPRequestHandler):
             except BakeError as e:
                 code = 502 if str(e).startswith("instrument schema unavailable") else 400
                 return self.send_json(code, {"ok": False, "error": str(e)})
-            new_instruments = list(instruments)
-            if target is None: new_instruments.append(entry)
-            else: new_instruments[target] = entry
+            if target_section == "instrumentPool":
+                entry["id"] = pool_id
+            new_section = list(pool if target_section == "instrumentPool"
+                               else instruments)
+            if target is None: new_section.append(entry)
+            else: new_section[target] = entry
+            extra = {}
+            if pool_id is not None: extra["pool_id"] = pool_id
+            if pad_note is not None: extra["pad_note"] = pad_note
             if who == "agent":
                 pend = c.execute("SELECT COUNT(*) FROM proposals WHERE project_id=? AND status='pending'",
                                  (pid,)).fetchone()[0]
@@ -587,13 +780,13 @@ class H(BaseHTTPRequestHandler):
                     "INSERT INTO proposals(project_id,title,payload,rationale,author,created_at,base_version)"
                     " VALUES (?,?,?,?,?,?,?)",
                     (pid, str(data.get("title") or f"bake {entry['name']}")[:200],
-                     json.dumps({"patch": {"instruments": new_instruments}}),
+                     json.dumps({"patch": {target_section: new_section}}),
                      str(data.get("rationale") or "")[:2000], who, now(), row["version"]))
                 pr = c.execute("SELECT * FROM proposals WHERE id=?", (cur.lastrowid,)).fetchone()
                 return self.send_json(201, {"ok": True, "proposal": prop_dict(pr),
-                    "asset": asset, "instrument": entry, "warnings": [],
+                    "asset": asset, "instrument": entry, "warnings": [], **extra,
                     "note": "pending oz accept; current grid untouched"})
-            song = dict(song); song["instruments"] = new_instruments
+            song = dict(song); song[target_section] = new_section
             v = row["version"] + 1
             c.execute("UPDATE projects SET song=?, version=?, updated_at=? WHERE id=?",
                       (json.dumps(song), v, now(), pid))
@@ -601,7 +794,7 @@ class H(BaseHTTPRequestHandler):
                       (pid, v, json.dumps(song), "oz-bake", now()))
             row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
             return self.send_json(200, {"ok": True, "project": proj_dict(row),
-                "asset": asset, "instrument": entry, "warnings": []})
+                "asset": asset, "instrument": entry, "warnings": [], **extra})
     def route(self):
         try: self._route()
         except (BrokenPipeError, ConnectionResetError): pass
@@ -723,12 +916,16 @@ class H(BaseHTTPRequestHandler):
                     song["derived_from"] = src_id
                     title = str(data.get("title") or src["title"])[:200]
                     song["title"] = title
-                    warnings = process_bake_true(c, who, song.get("instruments"))
+                    warnings = process_song_bake_true(c, who, song)
                 else:
                     song = data.get("song") or data.get("pattern") or {}
                     if not isinstance(song, dict): return self.send_json(400, {"ok": False, "error": "song object required"})
+                    errs = pool_errors(song)
+                    if errs:
+                        return self.send_json(400, {"ok": False,
+                            "error": "; ".join(errs), "errors": errs})
                     title = str(data.get("title") or song.get("title") or "untitled")[:200]
-                    warnings = process_bake_true(c, who, song.get("instruments")) \
+                    warnings = process_song_bake_true(c, who, song) \
                         + template_warnings(song)
                 pid = "p-" + secrets.token_hex(10)
                 t = now()
@@ -765,14 +962,35 @@ class H(BaseHTTPRequestHandler):
                     try: payload, warnings = clean_patch(payload)
                     except ValueError as e:
                         return self.send_json(400, {"ok": False, "error": str(e)})
-                    warnings += process_bake_true(
-                        c, who, payload["patch"].get("instruments"))
-                elif isinstance(payload.get("instruments"), list):
-                    warnings += process_bake_true(c, who, payload["instruments"])
+                # a write that touches instruments/instrumentPool
+                # (or a full song) must not store a dangling pool
+                # reference; unrelated patches are not blocked by
+                # pre-existing state. checked pre-bake: bake:true
+                # preserves pool ids.
+                touches_pool = any(
+                    k in (payload.get("patch") or payload)
+                    for k in ("instruments", "instrumentPool"))
+                resulting = None
                 try:
                     resulting, _ = apply_payload(json.loads(row["song"]), payload)
-                    warnings += template_warnings(resulting)
                 except Exception: pass
+                if touches_pool and isinstance(resulting, dict):
+                    errs = pool_errors(resulting)
+                    if errs:
+                        return self.send_json(400, {"ok": False,
+                            "error": "; ".join(errs), "errors": errs})
+                if "patch" in payload:
+                    state = {"baked": 0}
+                    warnings += process_bake_true(
+                        c, who, payload["patch"].get("instruments"),
+                        state=state)
+                    warnings += process_bake_true(
+                        c, who, payload["patch"].get("instrumentPool"),
+                        label="pool instrument", state=state)
+                elif isinstance(payload, dict):
+                    warnings += process_song_bake_true(c, who, payload)
+                if isinstance(resulting, dict):
+                    warnings += template_warnings(resulting)
                 base_version = data.get("base_version", row["version"])
                 if isinstance(base_version, bool) or not isinstance(base_version, int) or base_version < 1:
                     return self.send_json(400, {"ok": False, "error": "base_version must be a positive integer"})
