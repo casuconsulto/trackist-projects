@@ -58,6 +58,16 @@ def init_db():
           author TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
           created_at INTEGER NOT NULL, decided_at INTEGER);
         """)
+        # additive migrations (same db backs canonical: backward
+        # compatible only). base_version: project version a
+        # proposal was written against; legacy rows backfill to
+        # the project's version at migration time.
+        pcols = {r[1] for r in c.execute("PRAGMA table_info(proposals)")}
+        if "base_version" not in pcols:
+            c.execute("ALTER TABLE proposals ADD COLUMN base_version INTEGER")
+        c.execute("""UPDATE proposals SET base_version=
+          (SELECT version FROM projects WHERE projects.id=proposals.project_id)
+          WHERE base_version IS NULL""")
 def session_cookie():
     exp = str(now() + 30 * 86400)
     sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
@@ -87,10 +97,64 @@ def proj_dict(r, full=True):
     if full: d["song"] = json.loads(r["song"])
     return d
 def prop_dict(r):
+    try: base = r["base_version"]
+    except (IndexError, KeyError): base = None
     return {"id": r["id"], "project_id": r["project_id"], "title": r["title"],
             "payload": json.loads(r["payload"]), "rationale": r["rationale"],
-            "author": r["author"], "status": r["status"],
+            "author": r["author"], "status": r["status"], "base_version": base,
             "created_at": r["created_at"], "decided_at": r["decided_at"]}
+# proposal patch payloads: {patch:{instruments|tracks|patterns|
+# sequence|meta}} replaces named sections wholesale on accept,
+# merging into the then-current song. meta is the scalar header.
+PATCH_SECTIONS = ("instruments", "tracks", "patterns", "sequence")
+META_KEYS = ("title", "bpm", "lpb", "template", "templateNotes")
+def clean_patch(payload):
+    """validate a {patch:{...}} payload -> (cleaned payload, warnings).
+    raises ValueError with a named reason on structural errors."""
+    patch = payload.get("patch")
+    if not isinstance(patch, dict) or not patch:
+        raise ValueError("patch object required")
+    warnings = [{"code": "unknown-field",
+                 "message": f"unknown payload field: {k}"}
+                for k in payload if k != "patch"]
+    out = {}
+    for k, v in patch.items():
+        if k in PATCH_SECTIONS:
+            if not isinstance(v, list):
+                raise ValueError(f"patch.{k} must be a list")
+            out[k] = v
+        elif k == "meta":
+            if not isinstance(v, dict):
+                raise ValueError("patch.meta must be an object")
+            meta = {}
+            for mk, mv in v.items():
+                if mk in META_KEYS: meta[mk] = mv
+                else: warnings.append({"code": "unknown-field",
+                    "message": f"unknown meta field: {mk}"})
+            out[k] = meta
+        else:
+            raise ValueError(f"unknown patch section: {k}")
+    return {"patch": out}, warnings
+def apply_payload(song, payload):
+    """accepted payload -> (new song, new title or None).
+    full song replaces; {pattern_index, pattern} patches one
+    pattern; {patch:{...}} merges sections into current song."""
+    if isinstance(payload.get("patch"), dict):
+        song = dict(song); title = None
+        for k in PATCH_SECTIONS:
+            if k in payload["patch"]: song[k] = payload["patch"][k]
+        for k, v in (payload["patch"].get("meta") or {}).items():
+            if k in META_KEYS: song[k] = v
+            if k == "title": title = str(v)[:200]
+        return song, title
+    if "pattern" in payload and "pattern_index" in payload:
+        song = dict(song)
+        pats = list(song.get("patterns") or [])
+        i = int(payload["pattern_index"])
+        while len(pats) <= i: pats.append({})
+        pats[i] = payload["pattern"]; song["patterns"] = pats
+        return song, None
+    return payload, None
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -247,11 +311,20 @@ class H(BaseHTTPRequestHandler):
                 payload = data.get("payload") or data.get("pattern") or data.get("song")
                 if not isinstance(payload, dict):
                     return self.send_json(400, {"ok": False, "error": "payload object required"})
-                cur = c.execute("INSERT INTO proposals(project_id,title,payload,rationale,author,created_at) VALUES (?,?,?,?,?,?)",
+                warnings = []
+                if "patch" in payload:
+                    try: payload, warnings = clean_patch(payload)
+                    except ValueError as e:
+                        return self.send_json(400, {"ok": False, "error": str(e)})
+                base_version = data.get("base_version", row["version"])
+                if isinstance(base_version, bool) or not isinstance(base_version, int) or base_version < 1:
+                    return self.send_json(400, {"ok": False, "error": "base_version must be a positive integer"})
+                cur = c.execute("INSERT INTO proposals(project_id,title,payload,rationale,author,created_at,base_version) VALUES (?,?,?,?,?,?,?)",
                     (pid, str(data.get("title") or "pattern proposal")[:200], json.dumps(payload),
-                     str(data.get("rationale") or "")[:2000], who, now()))
+                     str(data.get("rationale") or "")[:2000], who, now(), base_version))
                 pr = c.execute("SELECT * FROM proposals WHERE id=?", (cur.lastrowid,)).fetchone()
                 return self.send_json(201, {"ok": True, "proposal": prop_dict(pr),
+                    "warnings": warnings,
                     "note": "pending oz accept; current grid untouched"})
             if method == "POST" and action:
                 if who != "oz":
@@ -263,19 +336,27 @@ class H(BaseHTTPRequestHandler):
                 if action == "reject":
                     c.execute("UPDATE proposals SET status='rejected', decided_at=? WHERE id=?", (now(), prop_id))
                 else:
+                    try: data = self.body_json() if self._raw else {}
+                    except Exception:
+                        return self.send_json(400, {"ok": False, "error": "json body required"})
+                    # stale-base guard: a proposal written against
+                    # an older version never silently overwrites;
+                    # oz confirms explicitly naming both versions.
+                    base_version = pr["base_version"]
+                    if base_version != row["version"] and data.get("confirm_stale") is not True:
+                        return self.send_json(409, {"ok": False,
+                            "error": "stale_base_version",
+                            "base_version": base_version,
+                            "current_version": row["version"]})
                     payload = json.loads(pr["payload"])
-                    song = json.loads(row["song"])
-                    # payload may be full song or pattern patch {pattern_index, pattern}
-                    if "pattern" in payload and "pattern_index" in payload:
-                        pats = song.setdefault("patterns", [])
-                        i = int(payload["pattern_index"])
-                        while len(pats) <= i: pats.append({})
-                        pats[i] = payload["pattern"]
-                    else:
-                        song = payload
+                    song, title = apply_payload(json.loads(row["song"]), payload)
                     v = row["version"] + 1
-                    c.execute("UPDATE projects SET song=?, version=?, updated_at=? WHERE id=?",
-                              (json.dumps(song), v, now(), pid))
+                    if title is not None:
+                        c.execute("UPDATE projects SET song=?, title=?, version=?, updated_at=? WHERE id=?",
+                                  (json.dumps(song), title, v, now(), pid))
+                    else:
+                        c.execute("UPDATE projects SET song=?, version=?, updated_at=? WHERE id=?",
+                                  (json.dumps(song), v, now(), pid))
                     c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
                               (pid, v, json.dumps(song), "oz-accept:" + pr["author"], now()))
                     c.execute("UPDATE proposals SET status='accepted', decided_at=? WHERE id=?", (now(), prop_id))
