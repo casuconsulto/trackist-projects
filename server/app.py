@@ -6,9 +6,10 @@ oz accepts or rejects (session only, never agent token). accepted
 grid is versioned, never overwritten in place. stdlib + sqlite.
 spec: specs/trackist-project-backend.md
 """
-import argparse, hashlib, hmac, html, json, os, re, secrets, sqlite3, time
+import argparse, base64, hashlib, hmac, html, json, os, re, secrets, shutil
+import sqlite3, subprocess, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import urllib.parse
+import urllib.parse, urllib.request
 
 PID = re.compile(r"^p-[a-z0-9]{16,32}$")
 MAX_BODY = 512 * 1024
@@ -76,6 +77,18 @@ def init_db():
             try: src = json.loads(r["song"]).get("derived_from")
             except Exception: src = None
             if src: c.execute("UPDATE projects SET derived_from=? WHERE id=?", (src, r["id"]))
+        # render assets (phase 1d bake): content-addressed wav
+        # blobs beside the db; render_cache maps a canonical
+        # render spec to its asset so identical params never
+        # re-render (noise engines are not byte-deterministic).
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS assets(
+          sha256 TEXT PRIMARY KEY, bytes INTEGER NOT NULL,
+          content_type TEXT NOT NULL, created_by TEXT DEFAULT '',
+          created_at INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'render');
+        CREATE TABLE IF NOT EXISTS render_cache(
+          render_key TEXT PRIMARY KEY, sha256 TEXT NOT NULL, meta TEXT NOT NULL);
+        """)
 def session_cookie():
     exp = str(now() + 30 * 86400)
     sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
@@ -168,6 +181,195 @@ def template_summary(r):
             "lpb": song.get("lpb"), "templateNotes": song.get("templateNotes"),
             "instruments": instruments, "tracks": tracks, "sections": sections,
             "editor_url": lk["editor_url"], "player_url": lk["player_url"]}
+# --- bake-instrument (phase 1d) -------------------------------------
+# render via node subprocess running the vendored frontend engines
+# (server/vendor/synth-gen.js + interop/wav-helper.js, refreshed by
+# tools/refresh-vendor.sh). preset params come from the published
+# instrument-schema.json — no preset/param table in python.
+ENGINES = ("drum", "subtractive", "additive", "fm", "basic", "sfxr")
+MAX_BAKE_DURATION = 10.0
+MAX_BAKES_PER_REQUEST = 32
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+SCHEMA_CACHE = {"url": None, "at": 0, "data": None}
+class BakeError(Exception): pass
+def _vendor_hash():
+    h = hashlib.sha256()
+    for rel in ("vendor/synth-gen.js", "vendor/interop/wav-helper.js",
+                "render.mjs"):
+        try: h.update(open(os.path.join(SERVER_DIR, rel), "rb").read())
+        except OSError: pass
+    return h.hexdigest()
+VENDOR_HASH = _vendor_hash()
+def fetch_schema():
+    url = os.environ.get("TRACKIST_SCHEMA_URL") or \
+        "https://trackist.casuconsulto.click/instrument-schema.json"
+    if SCHEMA_CACHE["data"] is not None and SCHEMA_CACHE["url"] == url \
+            and now() - SCHEMA_CACHE["at"] < 600:
+        return SCHEMA_CACHE["data"]
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            data = json.loads(r.read(2 * 1024 * 1024))
+    except Exception as e:
+        if SCHEMA_CACHE["data"] is not None and SCHEMA_CACHE["url"] == url:
+            return SCHEMA_CACHE["data"]  # stale beats unavailable
+        raise BakeError(f"instrument schema unavailable: {e}")
+    SCHEMA_CACHE.update(url=url, at=now(), data=data)
+    return data
+def resolve_preset(preset_id):
+    """preset id -> (engine, preset dict) from instrument-schema.json"""
+    schema = fetch_schema()
+    for engine, edef in (schema.get("engines") or {}).items():
+        for p in (edef or {}).get("presets") or []:
+            if isinstance(p, dict) and p.get("id") == preset_id:
+                return engine, p
+    raise BakeError(f"unknown preset: {preset_id}")
+def parse_note(note):
+    """int (48=C-4) or tracker name 'C-4'/'C#4' -> int"""
+    if isinstance(note, bool): raise BakeError(f"bad note: {note}")
+    if isinstance(note, int): v = note
+    elif isinstance(note, str):
+        m = re.match(r"^([A-Ga-g])(#|b|-)?(-?\d)$", note.strip())
+        if not m: raise BakeError(f"bad note: {note}")
+        semi = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[m.group(1).upper()]
+        if m.group(2) == "#": semi += 1
+        elif m.group(2) == "b": semi -= 1
+        v = int(m.group(3)) * 12 + semi
+    else: raise BakeError(f"bad note: {note}")
+    if not 0 <= v <= 119: raise BakeError(f"note out of range: {note}")
+    return v
+def asset_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(CFG["db"])), "assets")
+def asset_path(sha): return os.path.join(asset_dir(), sha + ".wav")
+def store_asset(c, wav, who):
+    """content-addressed store -> (sha256, existed)"""
+    sha = hashlib.sha256(wav).hexdigest()
+    row = c.execute("SELECT sha256 FROM assets WHERE sha256=?", (sha,)).fetchone()
+    existed = bool(row) and os.path.isfile(asset_path(sha))
+    if not os.path.isfile(asset_path(sha)):
+        os.makedirs(asset_dir(), exist_ok=True)
+        tmp = asset_path(sha) + f".tmp{secrets.token_hex(4)}"
+        with open(tmp, "wb") as f: f.write(wav)
+        os.replace(tmp, asset_path(sha))
+    c.execute("INSERT OR IGNORE INTO assets(sha256,bytes,content_type,created_by,created_at,kind)"
+              " VALUES (?,?,?,?,?,?)", (sha, len(wav), "audio/wav", who, now(), "render"))
+    return sha, existed
+def render_wav(engine, flat):
+    """node subprocess -> (wav bytes, meta). raises BakeError."""
+    node = os.environ.get("TRACKIST_PROJECTS_NODE") or shutil.which("node")
+    if not node: raise BakeError("node not available on server")
+    try:
+        p = subprocess.run([node, os.path.join(SERVER_DIR, "render.mjs")],
+            input=json.dumps({"engine": engine, "params": flat}).encode(),
+            capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise BakeError("render timed out")
+    if p.returncode != 0:
+        raise BakeError("render failed: " +
+                        p.stderr.decode(errors="replace").strip()[:300])
+    try:
+        out = json.loads(p.stdout)
+        wav = base64.b64decode(out["wav_base64"])
+    except Exception:
+        raise BakeError("render failed: bad renderer output")
+    if wav[:4] != b"RIFF" or out.get("sampleRate") != 44100:
+        raise BakeError("render failed: not a 44100hz wav")
+    return wav, {k: out.get(k) for k in
+                 ("name", "baseNote", "loopMode", "loopStart", "loopEnd")}
+def bake_entry(c, who, name, engine, params, settings, preset_id=None,
+               note=None, duration=None, volume=None, panning=None):
+    """render one synth spec -> (sample instrument entry, asset dict).
+    params/settings are the resolved (preset-merged) dicts; they
+    ride in baked_from so the bake is reversible/re-bakeable."""
+    if engine not in ENGINES: raise BakeError(f"unknown engine: {engine}")
+    if not isinstance(params, dict) or not isinstance(settings, dict):
+        raise BakeError("params/settings must be objects")
+    flat = {**params, **settings}
+    flat.pop("name", None)
+    if duration is not None:
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) \
+                or not 0 < duration <= MAX_BAKE_DURATION:
+            raise BakeError(f"duration must be <= {MAX_BAKE_DURATION:g}s")
+        flat["duration"] = duration
+    elif isinstance(flat.get("duration"), (int, float)) \
+            and flat["duration"] > MAX_BAKE_DURATION:
+        raise BakeError(f"duration must be <= {MAX_BAKE_DURATION:g}s")
+    if note is not None: flat["baseNote"] = parse_note(note)
+    render_key = hashlib.sha256(json.dumps(
+        {"engine": engine, "params": flat, "vendor": VENDOR_HASH},
+        sort_keys=True).encode()).hexdigest()
+    cached = c.execute("SELECT sha256, meta FROM render_cache WHERE render_key=?",
+                       (render_key,)).fetchone()
+    if cached and os.path.isfile(asset_path(cached["sha256"])):
+        sha, meta, existed = cached["sha256"], json.loads(cached["meta"]), True
+        nbytes = os.path.getsize(asset_path(sha))
+    else:
+        wav, meta = render_wav(engine, flat)
+        sha, existed = store_asset(c, wav, who)
+        nbytes = len(wav)
+        c.execute("INSERT OR REPLACE INTO render_cache(render_key,sha256,meta)"
+                  " VALUES (?,?,?)", (render_key, sha, json.dumps(meta)))
+    baked_from = {"engine": engine, "params": params, "settings": settings}
+    if preset_id: baked_from["preset"] = preset_id
+    if note is not None: baked_from["note"] = flat["baseNote"]
+    if duration is not None: baked_from["duration"] = duration
+    entry = {"name": name or meta.get("name") or engine, "kind": "sample",
+             "asset": "sha256:" + sha, "baseNote": meta.get("baseNote", 48),
+             "transpose": 0, "finetune": 0,
+             "volume": 1 if volume is None else volume,
+             "panning": 0.5 if panning is None else panning,
+             "loop": {"mode": meta.get("loopMode") or "Off",
+                      "start": meta.get("loopStart") or 0,
+                      "end": meta.get("loopEnd") or 0},
+             "baked_from": baked_from}
+    asset = {"asset": "sha256:" + sha, "sha256": sha, "bytes": nbytes,
+             "content_type": "audio/wav", "kind": "render",
+             "url": f"/api/assets/{sha}", "existed": existed}
+    return entry, asset
+def resolve_synth_spec(entry, overrides=None):
+    """synth entry / bake body -> (engine, params, settings, preset_id).
+    preset params/settings are the base; entry params/settings and
+    explicit overrides win."""
+    overrides = overrides or {}
+    preset_id = overrides.get("preset") or entry.get("preset")
+    engine = overrides.get("engine") or entry.get("engine")
+    params, settings, preset_name = {}, {}, None
+    if preset_id:
+        p_engine, preset = resolve_preset(str(preset_id))
+        preset_name = preset.get("name")
+        engine = engine or p_engine
+        params.update(preset.get("params") or {})
+        settings.update(preset.get("settings") or {})
+    params.update(entry.get("params") or {})
+    settings.update(entry.get("settings") or {})
+    params.update(overrides.get("params") or {})
+    settings.update(overrides.get("settings") or {})
+    if not engine:
+        raise BakeError("no engine or preset to bake")
+    return engine, params, settings, preset_id, preset_name
+def process_bake_true(c, who, instruments):
+    """bake:true synth entries render before store; a failed render
+    keeps the synth entry + a bake-failed warning. mutates the list
+    in place, returns warnings."""
+    warnings, baked = [], 0
+    if not isinstance(instruments, list): return warnings
+    for i, entry in enumerate(instruments):
+        if not isinstance(entry, dict) or entry.get("bake") is not True: continue
+        name = str(entry.get("name") or f"instrument {i}")
+        try:
+            if entry.get("kind") not in (None, "synth"):
+                raise BakeError(f"cannot bake kind {entry.get('kind')}")
+            if baked >= MAX_BAKES_PER_REQUEST:
+                raise BakeError(f"bake cap ({MAX_BAKES_PER_REQUEST} per request)")
+            engine, params, settings, preset_id, _ = resolve_synth_spec(entry)
+            new_entry, _ = bake_entry(c, who, name, engine, params, settings,
+                preset_id=preset_id, volume=entry.get("volume"),
+                panning=entry.get("panning"))
+            instruments[i] = new_entry; baked += 1
+        except BakeError as e:
+            entry.pop("bake", None)
+            warnings.append({"code": "bake-failed",
+                "message": f"instrument {i} ({name}): {e}; kept as synth entry"})
+    return warnings
 def prop_dict(r):
     try: base = r["base_version"]
     except (IndexError, KeyError): base = None
@@ -291,6 +493,93 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self): self.route()
     def do_HEAD(self): self.route()
     def do_POST(self): self.route()
+    def bake_instrument(self, pid, method):
+        """POST /api/projects/<id>/bake-instrument — render a synth
+        instrument server-side into a sample entry. agent bake lands
+        as a proposal; oz bake applies directly as a new version."""
+        if method != "POST":
+            return self.send_json(405, {"ok": False, "error": "method not allowed"})
+        if not auth_configured():
+            return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
+        who = self.who()
+        if not who: return self.send_json(401, {"ok": False, "error": "auth required"})
+        if not self.rate_ok("write:" + who):
+            return self.send_json(429, {"ok": False, "error": "rate limit"})
+        if not PID.match(pid):
+            return self.send_json(400, {"ok": False, "error": "bad project id"})
+        try: data = self.body_json()
+        except Exception:
+            return self.send_json(400, {"ok": False, "error": "json body required"})
+        if not isinstance(data, dict):
+            return self.send_json(400, {"ok": False, "error": "json object required"})
+        with db() as c:
+            row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            if not row: return self.send_json(404, {"ok": False, "error": "unknown project"})
+            song = json.loads(row["song"])
+            instruments = list(song.get("instruments") or [])
+            def bad_index(v):
+                return isinstance(v, bool) or not isinstance(v, int) \
+                    or not 0 <= v < len(instruments)
+            try:
+                if "instrument_index" in data:
+                    i = data["instrument_index"]
+                    if bad_index(i):
+                        return self.send_json(400, {"ok": False,
+                            "error": f"instrument_index out of range: {i}"})
+                    src = instruments[i] if isinstance(instruments[i], dict) else {}
+                    if src.get("kind") not in (None, "synth"):
+                        return self.send_json(400, {"ok": False,
+                            "error": f"cannot bake kind {src.get('kind')}"})
+                    engine, params, settings, preset_id, preset_name = \
+                        resolve_synth_spec(src)
+                    name = data.get("name") or src.get("name") or preset_name
+                    volume, panning = src.get("volume"), src.get("panning")
+                    target = data.get("replace_index", i)
+                elif data.get("preset") or data.get("engine"):
+                    engine, params, settings, preset_id, preset_name = \
+                        resolve_synth_spec({}, overrides=data)
+                    name = data.get("name") or preset_name
+                    volume, panning = data.get("volume"), data.get("panning")
+                    target = data.get("replace_index")
+                else:
+                    return self.send_json(400, {"ok": False,
+                        "error": "instrument_index, preset, or engine required"})
+                if target is not None and bad_index(target):
+                    return self.send_json(400, {"ok": False,
+                        "error": f"replace_index out of range: {target}"})
+                entry, asset = bake_entry(c, who, name, engine, params, settings,
+                    preset_id=preset_id, note=data.get("note"),
+                    duration=data.get("duration"), volume=volume, panning=panning)
+            except BakeError as e:
+                code = 502 if str(e).startswith("instrument schema unavailable") else 400
+                return self.send_json(code, {"ok": False, "error": str(e)})
+            new_instruments = list(instruments)
+            if target is None: new_instruments.append(entry)
+            else: new_instruments[target] = entry
+            if who == "agent":
+                pend = c.execute("SELECT COUNT(*) FROM proposals WHERE project_id=? AND status='pending'",
+                                 (pid,)).fetchone()[0]
+                if pend >= MAX_PENDING:
+                    return self.send_json(429, {"ok": False, "error": "pending proposal cap"})
+                cur = c.execute(
+                    "INSERT INTO proposals(project_id,title,payload,rationale,author,created_at,base_version)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    (pid, str(data.get("title") or f"bake {entry['name']}")[:200],
+                     json.dumps({"patch": {"instruments": new_instruments}}),
+                     str(data.get("rationale") or "")[:2000], who, now(), row["version"]))
+                pr = c.execute("SELECT * FROM proposals WHERE id=?", (cur.lastrowid,)).fetchone()
+                return self.send_json(201, {"ok": True, "proposal": prop_dict(pr),
+                    "asset": asset, "instrument": entry, "warnings": [],
+                    "note": "pending oz accept; current grid untouched"})
+            song = dict(song); song["instruments"] = new_instruments
+            v = row["version"] + 1
+            c.execute("UPDATE projects SET song=?, version=?, updated_at=? WHERE id=?",
+                      (json.dumps(song), v, now(), pid))
+            c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
+                      (pid, v, json.dumps(song), "oz-bake", now()))
+            row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+            return self.send_json(200, {"ok": True, "project": proj_dict(row),
+                "asset": asset, "instrument": entry, "warnings": []})
     def route(self):
         try: self._route()
         except (BrokenPipeError, ConnectionResetError): pass
@@ -308,8 +597,16 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         path, method = u.path.rstrip("/") or "/", self.command
         if path == "/healthz":
+            assets = {"count": 0, "bytes": 0}
+            try:
+                with db() as c:
+                    r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(bytes),0) b FROM assets").fetchone()
+                    assets = {"count": r["n"], "bytes": r["b"]}
+            except Exception: pass
             return self.send_json(200, {"ok": True, "service": "trackist-projects",
-                "channel": CFG.get("channel", "dev"), "auth_configured": auth_configured()})
+                "channel": CFG.get("channel", "dev"), "auth_configured": auth_configured(),
+                "assets": assets,
+                "node": bool(os.environ.get("TRACKIST_PROJECTS_NODE") or shutil.which("node"))})
         if path == "/.deploy-token" or path.startswith("/assets/"):
             fp = os.path.join(CFG.get("root",""), path.lstrip("/"))
             if CFG.get("root") and os.path.isfile(fp) and os.path.abspath(fp).startswith(os.path.abspath(CFG["root"])):
@@ -335,6 +632,28 @@ class H(BaseHTTPRequestHandler):
             return self.send_html(200, INDEX)
         if path == "/api/session" and method == "GET":
             return self.send_json(200, {"ok": True, "who": self.who()})
+        am = re.match(r"^/api/assets/([0-9a-fA-F]{64})$", path)
+        if am:
+            # public read by hash (render assets only; uploads are
+            # phase 2). immutable: content-addressed bytes never change.
+            if method not in ("GET", "HEAD"):
+                return self.send_json(405, {"ok": False, "error": "method not allowed"})
+            sha = am.group(1).lower()
+            with db() as c:
+                row = c.execute("SELECT * FROM assets WHERE sha256=?", (sha,)).fetchone()
+            if not row or not os.path.isfile(asset_path(sha)):
+                return self.send_json(404, {"ok": False, "error": "unknown asset"})
+            body = open(asset_path(sha), "rb").read()
+            self.send_response(200)
+            self.send_header("content-type", row["content_type"])
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "public, max-age=31536000, immutable")
+            for k, v in self.cors_headers().items(): self.send_header(k, v)
+            self.end_headers()
+            if method != "HEAD": self.wfile.write(body)
+            return
+        if path.startswith("/api/assets"):
+            return self.send_json(404, {"ok": False, "error": "unknown asset"})
         if path == "/api/templates":
             if method != "GET":
                 return self.send_json(405, {"ok": False, "error": "method not allowed"})
@@ -347,6 +666,8 @@ class H(BaseHTTPRequestHandler):
                         templates.append(template_summary(r))
                 except Exception: pass
             return self.send_json(200, {"ok": True, "templates": templates})
+        bm = re.match(r"^/api/projects/(p-[a-z0-9]+)/bake-instrument$", path)
+        if bm: return self.bake_instrument(bm.group(1), method)
         m = re.match(r"^/api/projects(?:/(p-[a-z0-9]+))?(?:/proposals(?:/(\d+)/(accept|reject))?)?$", path)
         if not m: return self.send_json(404, {"ok": False, "error": "not found"})
         pid, prop_id, action = m.group(1), m.group(2), m.group(3)
@@ -380,11 +701,13 @@ class H(BaseHTTPRequestHandler):
                     song["derived_from"] = src_id
                     title = str(data.get("title") or src["title"])[:200]
                     song["title"] = title
+                    warnings = process_bake_true(c, who, song.get("instruments"))
                 else:
                     song = data.get("song") or data.get("pattern") or {}
                     if not isinstance(song, dict): return self.send_json(400, {"ok": False, "error": "song object required"})
                     title = str(data.get("title") or song.get("title") or "untitled")[:200]
-                    warnings = template_warnings(song)
+                    warnings = process_bake_true(c, who, song.get("instruments")) \
+                        + template_warnings(song)
                 pid = "p-" + secrets.token_hex(10)
                 t = now()
                 c.execute("INSERT INTO projects(id,title,song,version,created_by,created_at,updated_at,derived_from)"
@@ -420,6 +743,10 @@ class H(BaseHTTPRequestHandler):
                     try: payload, warnings = clean_patch(payload)
                     except ValueError as e:
                         return self.send_json(400, {"ok": False, "error": str(e)})
+                    warnings += process_bake_true(
+                        c, who, payload["patch"].get("instruments"))
+                elif isinstance(payload.get("instruments"), list):
+                    warnings += process_bake_true(c, who, payload["instruments"])
                 try:
                     resulting, _ = apply_payload(json.loads(row["song"]), payload)
                     warnings += template_warnings(resulting)

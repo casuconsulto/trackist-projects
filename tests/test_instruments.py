@@ -227,6 +227,157 @@ class T(unittest.TestCase):
         plain = self.create(SONG, "unlisted")["project"]["id"]
         s, b, _ = req("GET", "/api/templates")
         self.assertNotIn(plain, [t["id"] for t in b["templates"]])
+    # --- bake-instrument + assets ---
+    def bake(self, pid, body, headers=AGENT):
+        return req("POST", f"/api/projects/{pid}/bake-instrument", body, headers)
+    def test_bake_preset_agent_proposal_then_accept(self):
+        pid = self.create()["project"]["id"]
+        s, b, _ = self.bake(pid, {"preset": "test-acid"})
+        self.assertEqual(s, 201, b)
+        entry, asset = b["instrument"], b["asset"]
+        self.assertEqual(entry["kind"], "sample")
+        self.assertEqual(entry["name"], "Test Acid")
+        self.assertRegex(entry["asset"], r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(entry["asset"], asset["asset"])
+        self.assertEqual(entry["baked_from"]["engine"], "subtractive")
+        self.assertEqual(entry["baked_from"]["preset"], "test-acid")
+        self.assertEqual(entry["baked_from"]["params"]["cutoff"], 650)
+        self.assertEqual(entry["baked_from"]["settings"]["osc1Type"], "saw")
+        self.assertEqual(b["warnings"], [])
+        self.assertEqual(b["proposal"]["base_version"], 1)
+        # agent bake does not touch the accepted song
+        s, b2, _ = req("GET", f"/api/projects/{pid}")
+        self.assertEqual(len(b2["project"]["song"]["instruments"]), 2)
+        self.assertEqual(b2["project"]["version"], 1)
+        # asset readable by hash before accept, immutable
+        s, raw, h = req("GET", asset["url"])
+        self.assertEqual(s, 200)
+        self.assertEqual(h.get_content_type(), "audio/wav")
+        self.assertIn("immutable", h.get("cache-control"))
+        self.assertTrue(raw.startswith(b"RIFF"))
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), asset["sha256"])
+        self.assertEqual(len(raw), asset["bytes"])
+        # oz accepts -> sample entry appended
+        s, b, _ = self.accept(pid, b["proposal"]["id"])
+        self.assertEqual(s, 200, b)
+        inst = b["project"]["song"]["instruments"]
+        self.assertEqual(len(inst), 3)
+        self.assertEqual(inst[2]["kind"], "sample")
+    def test_bake_existing_oz_direct_and_dedupe(self):
+        pid = self.create()["project"]["id"]
+        s, b, _ = self.bake(pid, {"instrument_index": 1}, self.oz)
+        self.assertEqual(s, 200, b)  # oz: direct new version
+        self.assertEqual(b["project"]["version"], 2)
+        entry = b["project"]["song"]["instruments"][1]
+        self.assertEqual(entry["kind"], "sample")
+        self.assertEqual(entry["name"], "bass")
+        self.assertEqual(entry["baked_from"]["engine"], "subtractive")
+        self.assertEqual(entry["baked_from"]["params"], {"cutoff": 650})
+        first_sha = b["asset"]["sha256"]
+        # identical params -> existing asset, no re-render
+        pid2 = self.create()["project"]["id"]
+        s, b, _ = self.bake(pid2, {"engine": "subtractive",
+                                   "params": {"cutoff": 650},
+                                   "settings": {"osc1Type": "saw"}})
+        self.assertEqual(s, 201, b)
+        self.assertEqual(b["asset"]["sha256"], first_sha)
+        self.assertTrue(b["asset"]["existed"])
+        # noisy engine dedupes by render spec too
+        s, b1, _ = self.bake(pid2, {"preset": "test-kick"})
+        s, b2, _ = self.bake(pid2, {"preset": "test-kick"})
+        self.assertEqual(b1["asset"]["sha256"], b2["asset"]["sha256"])
+        self.assertTrue(b2["asset"]["existed"])
+        s, b, _ = req("GET", "/healthz")
+        self.assertGreaterEqual(b["assets"]["count"], 2)
+        self.assertGreater(b["assets"]["bytes"], 0)
+        self.assertTrue(b["node"])
+    def test_bake_replace_and_note_duration(self):
+        pid = self.create()["project"]["id"]
+        s, b, _ = self.bake(pid, {"engine": "fm", "params": {"ratio": 3.5},
+                                  "name": "bell", "replace_index": 0,
+                                  "note": "C-3", "duration": 1.0}, self.oz)
+        self.assertEqual(s, 200, b)
+        inst = b["project"]["song"]["instruments"]
+        self.assertEqual(len(inst), 2)
+        self.assertEqual(inst[0]["name"], "bell")
+        self.assertEqual(inst[0]["baseNote"], 36)
+        self.assertEqual(inst[0]["baked_from"]["note"], 36)
+    def test_bake_errors(self):
+        pid = self.create()["project"]["id"]
+        for body, code in [({"preset": "nope"}, 400),
+                           ({"engine": "nope"}, 400),
+                           ({"instrument_index": 99}, 400),
+                           ({"replace_index": 99, "engine": "fm"}, 400),
+                           ({"engine": "fm", "duration": 11}, 400),
+                           ({"engine": "fm", "duration": 0}, 400),
+                           ({"engine": "fm", "note": "H-9"}, 400),
+                           ({}, 400)]:
+            s, b, _ = self.bake(pid, body)
+            self.assertEqual(s, code, (body, b))
+            self.assertIn("error", b)
+        s, b, _ = self.bake(pid, {"preset": "test-kick"}, headers={})
+        self.assertEqual(s, 401)
+        s, b, _ = self.bake("p-0123456789abcdef", {"preset": "test-kick"})
+        self.assertEqual(s, 404)
+        # meta/sample instruments cannot bake
+        song = json.loads(json.dumps(SONG))
+        song["instruments"].append({"name": "kitmeta", "kind": "meta",
+                                    "children": [0], "mapping": {"type": "kit", "pads": []}})
+        pid2 = self.create(song)["project"]["id"]
+        s, b, _ = self.bake(pid2, {"instrument_index": 2}, self.oz)
+        self.assertEqual(s, 400); self.assertIn("meta", b["error"])
+    def test_bake_true_on_create_and_propose(self):
+        song = json.loads(json.dumps(SONG))
+        song["instruments"][1] = {"name": "bass", "kind": "synth", "engine": "fm",
+                                  "params": {"ratio": 1.0}, "settings": {}, "bake": True}
+        b = self.create(song, "bake true")
+        entry = b["project"]["song"]["instruments"][1]
+        self.assertEqual(entry["kind"], "sample")
+        self.assertNotIn("bake", entry)
+        self.assertEqual([w for w in b["warnings"] if w["code"] == "bake-failed"], [])
+        s, raw, _ = req("GET", "/api/assets/" + entry["asset"].split(":")[1])
+        self.assertEqual(s, 200); self.assertTrue(raw.startswith(b"RIFF"))
+        # propose patch with bake:true renders before storing
+        pid = b["project"]["id"]
+        s, b, _ = self.propose(pid, {"patch": {"instruments": [
+            {"name": "kick", "kind": "synth", "preset": "test-kick", "bake": True}]}})
+        self.assertEqual(s, 201, b)
+        stored = b["proposal"]["payload"]["patch"]["instruments"][0]
+        self.assertEqual(stored["kind"], "sample")
+        self.assertEqual(stored["baked_from"]["preset"], "test-kick")
+    def test_bake_true_failure_keeps_synth(self):
+        song = json.loads(json.dumps(SONG))
+        song["instruments"][0] = {"name": "mystery", "kind": "synth", "engine": "bogus",
+                                  "params": {}, "settings": {}, "bake": True}
+        song["instruments"][1] = {"name": "ghost", "kind": "synth",
+                                  "preset": "no-such-preset", "bake": True}
+        b = self.create(song, "bake fails")
+        inst = b["project"]["song"]["instruments"]
+        self.assertEqual(inst[0]["kind"], "synth")
+        self.assertEqual(inst[0]["engine"], "bogus")
+        self.assertNotIn("bake", inst[0])
+        self.assertEqual(inst[1]["kind"], "synth")
+        codes = [w["code"] for w in b["warnings"]]
+        self.assertEqual(codes.count("bake-failed"), 2)
+        msgs = " ".join(w["message"] for w in b["warnings"])
+        self.assertIn("mystery", msgs); self.assertIn("no-such-preset", msgs)
+    def test_asset_read_404(self):
+        s, b, _ = req("GET", "/api/assets/" + "0" * 64)
+        self.assertEqual(s, 404)
+        s, b, _ = req("GET", "/api/assets/not-a-hash")
+        self.assertEqual(s, 404)
+        s, b, _ = req("POST", "/api/assets", {"x": 1}, AGENT)  # no upload route (phase 2)
+        self.assertEqual(s, 404)
+class Vendor(unittest.TestCase):
+    def test_vendored_copies_match_provenance_hash(self):
+        for rel in ("server/vendor/synth-gen.js",
+                    "server/vendor/interop/wav-helper.js"):
+            raw = open(os.path.join(ROOT, rel), "rb").read()
+            header, _, body = raw.partition(b"// --- vendored body begins ---\n")
+            self.assertTrue(body, rel)
+            claimed = [l for l in header.decode().splitlines()
+                       if "source sha256:" in l][0].split()[-1]
+            self.assertEqual(hashlib.sha256(body).hexdigest(), claimed, rel)
 class Migration(unittest.TestCase):
     def test_legacy_db_backfills(self):
         tmp = tempfile.mkdtemp(); dbp = tmp+"/legacy.db"

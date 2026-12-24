@@ -3,9 +3,10 @@
 server-side storage for trackist songs. a project gets a permanent
 unguessable `p-<id>` link that opens in the trackist editor and
 player. agents create projects from pattern json — a song from a
-description — and propose pattern changes as new versions. oz
-accepts or rejects; agent writes never overwrite the accepted grid,
-and every accept is a new version, not an edit in place.
+description, instruments included — and propose changes as new
+versions. oz accepts or rejects; agent writes never overwrite the
+accepted grid, and every accept is a new version, not an edit in
+place.
 
 part of trackist, not its own canonical subdomain (oz ruling
 2026-12-23). public api under the trackist host:
@@ -14,46 +15,118 @@ canonical https://trackist.casuconsulto.click/api/projects/*
 https://trackist.preview.casuconsulto.click/api/projects/*
 (preview-server proxies here).
 trackist-projects.dev.casuconsulto.click stays the dev backend /
-direct host. trackist loads `p-<id>` links
-(editor + player): it fetches the accepted grid,
-converts the json to a song (generated synth saw voices — json
-carries no sample audio yet), and shows pending proposals with
-oz-only accept/reject when logged in.
+direct host. trackist loads `p-<id>` links (editor + player): it
+fetches the accepted song and converts the json — synth, sample,
+and meta instrument entries included — and shows pending proposals
+with oz-only accept/reject when logged in.
+
+## songs, instruments, templates
+
+song json is `trackist-project-song/1`: title/bpm/lpb, tracks
+(volume, panning, mute, solo, `defaultInstrument`), instruments,
+patterns, sequence. instrument entries are synth
+(`{kind:"synth", engine, params, settings, preset?}` — drum,
+subtractive, additive, fm, basic, sfxr), sample
+(`{kind:"sample", asset:"sha256:<hex>", baseNote, loop, ...}`), or
+meta (`{kind:"meta", children, mapping}` — kit/layer/split over
+other instruments). the backend stores the json opaquely; param
+validation lives in casu-mcp and the frontend converter, both
+reading the published `instrument-schema.json` on the trackist
+host.
+
+a template is a project whose song carries `"template": true`
+(preformed instruments/tracks/structure, no notes, optional
+`templateNotes`). instantiating copies it into a new project with
+`derived_from` recorded; the template is never edited by
+instantiation.
+
+## bake
+
+`bake-instrument` renders a synth instrument server-side into a
+sample entry: the same `synth-gen.js` engines the browser runs,
+vendored under `server/vendor/` (with `interop/wav-helper.js`) and
+run through node (`server/render.mjs`). the wav is stored
+content-addressed by sha256 — asset rows in sqlite, blobs beside
+the db — and the entry keeps `baked_from` provenance, so a bake is
+reversible and identical params hit the existing asset instead of
+re-rendering. preset params resolve from `instrument-schema.json`
+(env `TRACKIST_SCHEMA_URL`, cached 10 minutes); there is no preset
+table in python. an agent bake lands as a proposal; an oz-session
+bake applies directly as a new version. an instrument entry with
+`"bake": true` in a create/propose payload renders before storing;
+a failed render keeps the synth entry and returns a `bake-failed`
+warning.
+
+vendoring drift is the named risk: `tools/refresh-vendor.sh`
+re-copies the engines from the frontend repo with a provenance
+header (source path + sha256), and a test asserts the vendored
+body still matches its header hash. refresh + tests + commit when
+the frontend engines change.
 
 ## api
 
-- `POST /api/projects` {title, song} — agent bearer or oz session
+- `POST /api/projects` {title, song} — agent bearer or oz session;
+  201 {ok, project, warnings}
+- `POST /api/projects` {from_template: "p-<id>", title?} —
+  instantiate a template; 404 unknown, 400 non-template source
+- `GET /api/templates` — public template summaries (instruments,
+  tracks, sections)
 - `GET /api/projects/<p-id>` — public read by unguessable id
 - `GET /api/projects` — authed list
-- `POST /api/projects/<p-id>/proposals` {title, payload, rationale}
-  payload is a full song or `{pattern_index, pattern}` patch
+- `POST /api/projects/<p-id>/proposals` {title, payload, rationale,
+  base_version?} — payload is a full song, a `{pattern_index,
+  pattern}` patch, or a section patch
+  `{patch:{instruments|tracks|patterns|sequence|meta}}` that merges
+  into the current song on accept. `base_version` defaults to the
+  current version; accepting a stale proposal is 409
+  `stale_base_version` unless the accept body carries
+  `{confirm_stale: true}`
 - `GET /api/projects/<p-id>/proposals`
 - `POST .../proposals/<n>/accept|reject` — oz passcode session only,
   never the agent token, no mcp accept tool
+- `POST /api/projects/<p-id>/bake-instrument` {instrument_index} |
+  {preset} | {engine, params, settings, name?}, optional
+  replace_index/note/duration (<=10s, 44100hz) — agent gets a
+  proposal, oz a direct new version
+- `GET /api/assets/<sha256>` — public read by hash, immutable
+  cache (server-rendered assets only; uploads are a later phase)
 - `GET /api/session` — `{who: oz|agent|null}` for ui gating
-- `GET /healthz`
+- `GET /healthz` — includes asset count/bytes and node presence
+
+create/propose/bake responses carry `warnings: [{code, message}]`
+(empty when clean) — template-has-notes, empty-song, bake-failed,
+unknown-field.
 
 same-origin under the trackist host in normal use; cors
 allowlist (trackist canonical/preview/dev, `preview`) remains
 for direct dev-host access, credentialed, with preflight.
 
 caps: 512kb body, 200 projects, 50 pending proposals per project,
-write rate limit. fails closed when auth is unconfigured.
+write rate limit (bake shares it), render duration <=10s. fails
+closed when auth is unconfigured.
 
 agents reach it through casu-mcp trackist tools
-(`trackist_project_create`, `trackist_pattern_propose` with a
-project id), which hold the token server-side.
+(`trackist_project_create`, `trackist_project_propose`,
+`trackist_template_list`, `trackist_project_bake_instrument`),
+which hold the token server-side.
 
 ## run / deploy
 
-stdlib python3, sqlite (wal) beside the service, outside deploy dist.
+stdlib python3 + node (bake renders), sqlite (wal) beside the
+service, outside deploy dist. asset blobs live in `assets/`
+beside the db file.
 
 ```sh
 python3 server/app.py --port 8141 --db trackist-projects.db --env .env
 python3 -m unittest discover tests
+tools/refresh-vendor.sh   # re-vendor synth engines from frontend
 ```
 
 deploy through the driver, preview/dev first; see registry entry
-`trackist-projects` in deploy-budget. env: `CASU_UI_PASSCODE_HASH`,
+`trackist-projects` in deploy-budget. the same service/db backs
+canonical `/api/projects`, so changes stay additive and
+backward-compatible. env: `CASU_UI_PASSCODE_HASH`,
 `TRACKIST_PROJECTS_SECRET`, `TRACKIST_PROJECTS_AGENT_TOKEN`,
-`TRACKIST_PROJECTS_PUBLIC_BASE`, `TRACKIST_PROJECTS_CHANNEL`.
+`TRACKIST_PROJECTS_PUBLIC_BASE`, `TRACKIST_PROJECTS_CHANNEL`,
+`TRACKIST_SCHEMA_URL` (preset resolution; default canonical
+trackist host), `TRACKIST_PROJECTS_NODE` (node binary override).
