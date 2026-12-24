@@ -324,6 +324,85 @@ def structure_errors(song):
                 walk_notes(value, where)
     for pi, pattern in enumerate(song.get("patterns") or []):
         walk_notes(pattern, f"pattern {pi}")
+    # duplicate note cells: two notes addressed to the same
+    # track+column+line — converter last-one-wins at load, so
+    # storage refuses named (oz dec 24 2026). placement mirrors
+    # js/project-song.js: explicit track, else per-track shape
+    # index, else arrival index; explicit column exact, else
+    # smallest free column.
+    def line_entries(lines):
+        if isinstance(lines, list):
+            return [(i, l) for i, l in enumerate(lines) if l]
+        if isinstance(lines, dict):
+            out = []
+            for k, l in lines.items():
+                try: idx = int(k)
+                except (TypeError, ValueError): continue
+                if idx >= 0 and l: out.append((idx, l))
+            return out
+        return []
+    def notes_of(line):
+        if isinstance(line, list): return line
+        if isinstance(line, dict):
+            if isinstance(line.get("notes"), list):
+                return line["notes"]
+            if "note" in line: return [line]
+        if isinstance(line, str): return [{"note": line}]
+        return []
+    for pi, pattern in enumerate(song.get("patterns") or []):
+        if not isinstance(pattern, dict): continue
+        occupied = {}
+        def collect(lines, fixed):
+            for line_idx, line in line_entries(lines):
+                for j, entry in enumerate(notes_of(line)):
+                    if isinstance(entry, str):
+                        entry = {"note": entry}
+                    if not isinstance(entry, dict) \
+                            or "note" not in entry:
+                        continue
+                    authored = entry.get("track")
+                    if isinstance(authored, int) \
+                            and not isinstance(authored, bool):
+                        track = max(0, min(len(tracks) - 1,
+                                           authored)) \
+                            if tracks else authored
+                    elif fixed is not None:
+                        track = fixed
+                    elif tracks:
+                        track = min(j, len(tracks) - 1)
+                    else:
+                        track = j
+                    cols = occupied.setdefault(
+                        (track, line_idx), set())
+                    col = entry.get("column")
+                    if isinstance(col, int) \
+                            and not isinstance(col, bool) \
+                            and 0 <= col <= 11:
+                        if col in cols:
+                            name = tracks[track].get("name") \
+                                if 0 <= track < len(tracks) \
+                                and isinstance(
+                                    tracks[track], dict) \
+                                else track
+                            errors.append(
+                                f'pattern {pi}: two notes '
+                                f'addressed to track "{name}" '
+                                f"column {col} line "
+                                f"{line_idx}; the second "
+                                "would overwrite the first "
+                                "at load")
+                        cols.add(col)
+                    else:
+                        col = 0
+                        while col in cols: col += 1
+                        cols.add(col)
+        per_track = pattern.get("tracks")
+        if isinstance(per_track, list) and per_track:
+            for i, td in enumerate(per_track):
+                if isinstance(td, dict):
+                    collect(td.get("lines"), i)
+        else:
+            collect(pattern.get("lines"), None)
     return errors
 # --- bake-instrument (phase 1d) -------------------------------------
 # render via node subprocess running the vendored frontend engines

@@ -109,6 +109,14 @@ class T(unittest.TestCase):
                   "notes": [{"note": "C-4",
                              "column": -1}]}}}]}]},
              "note column"),
+            # duplicate cell: hat 8th + roll start, same
+            # track+column+line (oz dec 24 2026)
+            ({"tracks": [{"name": "drums", "noteColumns": 3}],
+              "patterns": [{"lines": {"60": {"notes": [
+                  {"note": "F#4", "track": 0, "column": 1},
+                  {"note": "F#4", "track": 0,
+                   "column": 1}]}}}]},
+             "two notes addressed"),
         ]
         for song, needle in cases:
             s, b, _ = self.create(song)
