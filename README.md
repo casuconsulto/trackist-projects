@@ -8,8 +8,8 @@ versions. oz accepts or rejects; agent writes never overwrite the
 accepted grid, and every accept is a new version, not an edit in
 place.
 
-part of trackist, not its own canonical subdomain (oz ruling
-2026-12-23). public api under the trackist host:
+part of trackist, not its own canonical subdomain. public api
+under the trackist host:
 canonical https://trackist.casuconsulto.click/api/projects/*
 (caddy proxies here), preview
 https://trackist.preview.casuconsulto.click/api/projects/*
