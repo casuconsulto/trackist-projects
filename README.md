@@ -159,3 +159,11 @@ backward-compatible. env: `CASU_UI_PASSCODE_HASH`,
 `TRACKIST_PROJECTS_PUBLIC_BASE`, `TRACKIST_PROJECTS_CHANNEL`,
 `TRACKIST_SCHEMA_URL` (preset resolution; default canonical
 trackist host), `TRACKIST_PROJECTS_NODE` (node binary override).
+
+## glossary
+
+| term | meaning |
+|---|---|
+| casuconsulto | the org that owns these projects (and its domain) |
+| deploy-budget | the deployment registry/driver that ships projects to servers |
+| oz | the maintainer |
