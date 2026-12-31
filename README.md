@@ -154,8 +154,12 @@ tools/refresh-vendor.sh   # re-vendor synth engines from frontend
 deploy through the driver, preview/dev first; see registry entry
 `trackist-projects` in deploy-budget. the same service/db backs
 canonical `/api/projects`, so changes stay additive and
-backward-compatible. env: `CASU_UI_PASSCODE_HASH`,
-`TRACKIST_PROJECTS_SECRET`, `TRACKIST_PROJECTS_AGENT_TOKEN`,
+backward-compatible. human login is unified auth (oidc client
+`trackist` at auth.casuconsulto.click; scopes
+`trackist:projects:read/write`, `trackist:proposals:accept`;
+session writes send the csrf token from `GET /api/session` as
+`x-csrf-token`). env: `AUTH_CLIENT_TRACKIST_SECRET`,
+`TRACKIST_PROJECTS_AGENT_TOKEN`,
 `TRACKIST_PROJECTS_PUBLIC_BASE`, `TRACKIST_PROJECTS_CHANNEL`,
 `TRACKIST_SCHEMA_URL` (preset resolution; default canonical
 trackist host), `TRACKIST_PROJECTS_NODE` (node binary override).

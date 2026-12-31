@@ -34,15 +34,31 @@ GROUPED = {
     "sequence": [{"pattern": 0}],
 }
 
+
+def seed_session(tmp):
+    """seeded unified-auth property session (real oidc flow is
+    covered in test_oidc_auth.py); returns auth headers."""
+    import hashlib as _h, json as _j, time as _t
+    rec = {"principal_id": "principal-test-1", "username": "oz",
+           "scopes": ["openid", "profile", "trackist:projects:read",
+                      "trackist:projects:write",
+                      "trackist:proposals:accept"],
+           "csrf": "test-csrf", "created_at": int(_t.time()),
+           "expires_at": int(_t.time()) + 86400,
+           "introspected_at": int(_t.time())}
+    with open(tmp + "/oidc-sessions.json", "w") as f:
+        _j.dump({_h.sha256(b"test-session-token").hexdigest(): rec}, f)
+    return {"cookie": "__Host-trackist_session=test-session-token",
+            "x-csrf-token": "test-csrf"}
+
 class T(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         env = {**os.environ,
-               "CASU_UI_PASSCODE_HASH":
-                   hashlib.sha256(b"pw").hexdigest(),
-               "TRACKIST_PROJECTS_SECRET": "s",
+               "AUTH_CLIENT_TRACKIST_SECRET": "test-client-secret",
                "TRACKIST_PROJECTS_AGENT_TOKEN": "tok"}
+        cls.oz = seed_session(cls.tmp)
         cls.p = subprocess.Popen(
             [sys.executable, ROOT + "/server/app.py",
              "--port", "18143", "--db", cls.tmp + "/t.db"],
@@ -53,17 +69,7 @@ class T(unittest.TestCase):
                     break
             except Exception:
                 time.sleep(0.1)
-        # oz login cookie
-        r = urllib.request.Request(
-            "http://127.0.0.1:18143/login",
-            data=b"passcode=pw", method="POST")
-        class NoRedir(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *a, **k):
-                return None
-        try:
-            urllib.request.build_opener(NoRedir).open(r)
-        except urllib.error.HTTPError as e:
-            cls.cookie = e.headers["set-cookie"].split(";")[0]
+        cls.cookie = cls.oz["cookie"]
     @classmethod
     def tearDownClass(cls):
         cls.p.terminate()
@@ -149,7 +155,7 @@ class T(unittest.TestCase):
         # oz saves: new version
         s, b, _ = req("POST", f"/api/projects/{pid}/save",
                       {"song": edited, "base_version": 1},
-                      {"cookie": self.cookie})
+                      self.oz)
         self.assertEqual(s, 200, b)
         self.assertEqual(b["project"]["version"], 2)
         self.assertEqual(
@@ -157,7 +163,7 @@ class T(unittest.TestCase):
         # stale base refused named
         s, b, _ = req("POST", f"/api/projects/{pid}/save",
                       {"song": edited, "base_version": 1},
-                      {"cookie": self.cookie})
+                      self.oz)
         self.assertEqual(s, 409)
         self.assertEqual(b["error"], "stale_base_version")
         self.assertEqual(b["current_version"], 2)
@@ -166,7 +172,7 @@ class T(unittest.TestCase):
         bad["tracks"][1]["noteColumns"] = 99
         s, b, _ = req("POST", f"/api/projects/{pid}/save",
                       {"song": bad, "base_version": 2},
-                      {"cookie": self.cookie})
+                      self.oz)
         self.assertEqual(s, 400)
         self.assertIn("noteColumns", b["error"])
 
@@ -186,7 +192,7 @@ class T(unittest.TestCase):
         s, b, _ = req(
             "POST",
             f"/api/projects/{pid}/proposals/{prop}/accept",
-            {}, {"cookie": self.cookie})
+            {}, self.oz)
         self.assertEqual(s, 200, b)
         self.assertEqual(
             b["project"]["song"]["tracks"][1]["noteColumns"], 3)

@@ -5,11 +5,19 @@ agent creates project from pattern json / proposes pattern versions;
 oz accepts or rejects (session only, never agent token). accepted
 grid is versioned, never overwritten in place. stdlib + sqlite.
 spec: specs/trackist-project-backend.md
+
+human login is unified auth (spec unified-auth slice 2): oidc-lite
+code+PKCE against auth.casuconsulto.click, client `trackist`,
+scopes trackist:projects:read/write + trackist:proposals:accept.
+no passcode form. agent bearer unchanged; public p-id reads stay
+public. session writes need csrf (token from GET /api/session).
 """
-import argparse, base64, hashlib, hmac, html, json, os, re, secrets, shutil
+import argparse, base64, hashlib, hmac, html, json, os, re, secrets, shutil, sys
 import sqlite3, subprocess, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.parse, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oidc_auth
 
 PID = re.compile(r"^p-[a-z0-9]{16,32}$")
 MAX_BODY = 512 * 1024
@@ -35,8 +43,23 @@ def load_env(path):
                 k, v = line.split("=", 1)
                 os.environ.setdefault(k.strip(), v.strip().strip('"'))
 def now(): return int(time.time())
+def oidc():
+    """unified-auth client for this surface (registry: client trackist)."""
+    db_dir = os.path.dirname(os.path.abspath(CFG.get("db") or "trackist-projects.db"))
+    return oidc_auth.OIDCClient(
+        client_id=env("OIDC_CLIENT_ID") or "trackist",
+        secret_var=env("OIDC_SECRET_VAR") or "AUTH_CLIENT_TRACKIST_SECRET",
+        redirect_uri=env("OIDC_REDIRECT_URI")
+        or "https://trackist.casuconsulto.click/auth/callback",
+        scopes=["trackist:projects:read", "trackist:projects:write",
+                "trackist:proposals:accept"],
+        cookie="__Host-trackist_session",
+        session_file=os.path.join(db_dir, "oidc-sessions.json"),
+        session_file_var="TRACKIST_OIDC_SESSION_FILE",
+        old_cookies=("trackist_projects_session",))
 def auth_configured():
-    return bool(os.environ.get("CASU_UI_PASSCODE_HASH") and env("SECRET") and env("AGENT_TOKEN"))
+    """true when agent token and the oidc client secret are both set."""
+    return bool(env("AGENT_TOKEN") and oidc().configured)
 def db():
     c = sqlite3.connect(CFG["db"]); c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA busy_timeout=5000")
@@ -89,24 +112,6 @@ def init_db():
         CREATE TABLE IF NOT EXISTS render_cache(
           render_key TEXT PRIMARY KEY, sha256 TEXT NOT NULL, meta TEXT NOT NULL);
         """)
-def session_cookie():
-    exp = str(now() + 30 * 86400)
-    sig = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
-    return exp + "." + sig
-def cookie_ok(val):
-    try:
-        exp, sig = val.split(".", 1)
-        want = hmac.new(env("SECRET").encode(), exp.encode(), hashlib.sha256).hexdigest()
-        return int(exp) > now() and hmac.compare_digest(sig, want)
-    except Exception: return False
-def cookie_header():
-    # SameSite=Lax (tightened dec 23 canonical flip): the
-    # frontend fetches same-origin on canonical + preview
-    # hosts, so no cross-site cookie carriage is needed;
-    # Secure added when served over https.
-    same = "SameSite=Lax; Secure" if CFG.get("secure") else "SameSite=Lax"
-    return (f"trackist_projects_session={session_cookie()}; Path=/; HttpOnly; "
-            f"{same}; Max-Age=2592000")
 def links(pid):
     base = CFG.get("trackist_base", "https://trackist.casuconsulto.click")
     return {"editor_url": f"{base}/{pid}", "player_url": f"{base}/player/{pid}",
@@ -721,16 +726,48 @@ class H(BaseHTTPRequestHandler):
         for k, v in {**self.cors_headers(), **(extra or {})}.items():
             self.send_header(k, v)
         self.end_headers(); self.wfile.write(body)
+    def session(self):
+        """live unified-auth property session dict, or None."""
+        if not hasattr(self, "_session"):
+            self._session = oidc().live_session(
+                self.headers.get("cookie", ""))
+        return self._session
     def who(self):
-        """'oz' session | 'agent' bearer | None"""
-        if not auth_configured(): return None
+        """'oz' oidc session | 'agent' bearer | None"""
         auth = self.headers.get("authorization", "")
-        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:], env("AGENT_TOKEN") or "\0"):
+        if auth.startswith("Bearer ") and env("AGENT_TOKEN") and hmac.compare_digest(auth[7:], env("AGENT_TOKEN")):
             return "agent"
-        for part in self.headers.get("cookie", "").split(";"):
-            k, _, v = part.strip().partition("=")
-            if k == "trackist_projects_session" and cookie_ok(v): return "oz"
+        return "oz" if self.session() else None
+    def actor(self):
+        """audit/author identity: principal_id for sessions."""
+        sess = self.session()
+        return sess["principal_id"] if sess and self.who() == "oz" else self.who()
+    def scope_ok(self, scope):
+        return oidc_auth.OIDCClient.require_scope(self.session(), scope)
+    def csrf_ok(self, data=None):
+        given = self.headers.get("x-csrf-token") or \
+            (data or {}).get("csrf") or ""
+        return oidc_auth.OIDCClient.csrf_ok(self.session(), given)
+    def write_gate(self, scope):
+        """None if this POST may proceed, else (code, obj).
+        agent bearer passes; session needs scope + csrf."""
+        if self.who() == "agent": return None
+        if not env("AGENT_TOKEN") and not oidc().configured:
+            return 503, {"ok": False, "error": "auth unconfigured"}
+        if not self.session():
+            return 401, {"ok": False, "error": "auth required"}
+        if not self.scope_ok(scope):
+            return 403, {"ok": False, "error": scope + " required"}
+        if not self.csrf_ok():
+            return 403, {"ok": False, "error": "csrf required"}
         return None
+    def send_headers(self, status, headers, body=b""):
+        self.send_response(status)
+        for k, v in self.cors_headers().items(): self.send_header(k, v)
+        for k, v in headers: self.send_header(k, v)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD": self.wfile.write(body)
     def rate_ok(self, key, limit=60):
         t = now(); hits = [x for x in RATE.get(key, []) if t - x < 60]
         if len(hits) >= limit: RATE[key] = hits; return False
@@ -769,10 +806,9 @@ class H(BaseHTTPRequestHandler):
         settings} a new entry appended, or at replace_index."""
         if method != "POST":
             return self.send_json(405, {"ok": False, "error": "method not allowed"})
-        if not auth_configured():
-            return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
+        g = self.write_gate("trackist:projects:write")
+        if g: return self.send_json(*g)
         who = self.who()
-        if not who: return self.send_json(401, {"ok": False, "error": "auth required"})
         if not self.rate_ok("write:" + who):
             return self.send_json(429, {"ok": False, "error": "rate limit"})
         if not PID.match(pid):
@@ -916,7 +952,7 @@ class H(BaseHTTPRequestHandler):
                         and bad_index(target):
                     return self.send_json(400, {"ok": False,
                         "error": f"replace_index out of range: {target}"})
-                entry, asset = bake_entry(c, who, name, engine, params, settings,
+                entry, asset = bake_entry(c, self.actor(), name, engine, params, settings,
                     preset_id=preset_id, note=data.get("note"),
                     duration=data.get("duration"), volume=volume, panning=panning)
             except BakeError as e:
@@ -941,7 +977,7 @@ class H(BaseHTTPRequestHandler):
                     " VALUES (?,?,?,?,?,?,?)",
                     (pid, str(data.get("title") or f"bake {entry['name']}")[:200],
                      json.dumps({"patch": {target_section: new_section}}),
-                     str(data.get("rationale") or "")[:2000], who, now(), row["version"]))
+                     str(data.get("rationale") or "")[:2000], self.actor(), now(), row["version"]))
                 pr = c.execute("SELECT * FROM proposals WHERE id=?", (cur.lastrowid,)).fetchone()
                 return self.send_json(201, {"ok": True, "proposal": prop_dict(pr),
                     "asset": asset, "instrument": entry, "warnings": [], **extra,
@@ -951,7 +987,7 @@ class H(BaseHTTPRequestHandler):
             c.execute("UPDATE projects SET song=?, version=?, updated_at=? WHERE id=?",
                       (json.dumps(song), v, now(), pid))
             c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
-                      (pid, v, json.dumps(song), "oz-bake", now()))
+                      (pid, v, json.dumps(song), "oz-bake:" + str(self.actor()), now()))
             row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
             return self.send_json(200, {"ok": True, "project": proj_dict(row),
                 "asset": asset, "instrument": entry, "warnings": [], **extra})
@@ -964,14 +1000,17 @@ class H(BaseHTTPRequestHandler):
         if method != "POST":
             return self.send_json(405, {"ok": False,
                 "error": "method not allowed"})
-        if not auth_configured():
-            return self.send_json(503, {"ok": False,
-                "error": "auth unconfigured"})
         who = self.who()
         if who != "oz":
             return self.send_json(403, {"ok": False,
                 "error": "save-back is oz-session only; "
                          "agents propose"})
+        if not self.scope_ok("trackist:projects:write"):
+            return self.send_json(403, {"ok": False,
+                "error": "trackist:projects:write required"})
+        if not self.csrf_ok():
+            return self.send_json(403, {"ok": False,
+                "error": "csrf required"})
         if not self.rate_ok("write:" + who):
             return self.send_json(429, {"ok": False,
                 "error": "rate limit"})
@@ -1001,7 +1040,7 @@ class H(BaseHTTPRequestHandler):
                     "error": "stale_base_version",
                     "base_version": base_version,
                     "current_version": row["version"]})
-            warnings = process_song_bake_true(c, who, song) \
+            warnings = process_song_bake_true(c, self.actor(), song) \
                 + template_warnings(song)
             title = str(song.get("title") or row["title"])[:200]
             v = row["version"] + 1
@@ -1011,7 +1050,7 @@ class H(BaseHTTPRequestHandler):
                       (json.dumps(song), title, v, now(),
                        song.get("derived_from"), pid))
             c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
-                      (pid, v, json.dumps(song), "oz-save", now()))
+                      (pid, v, json.dumps(song), "oz-save:" + str(self.actor()), now()))
             row = c.execute("SELECT * FROM projects WHERE id=?",
                             (pid,)).fetchone()
             return self.send_json(200, {"ok": True,
@@ -1041,6 +1080,7 @@ class H(BaseHTTPRequestHandler):
             except Exception: pass
             return self.send_json(200, {"ok": True, "service": "trackist-projects",
                 "channel": CFG.get("channel", "dev"), "auth_configured": auth_configured(),
+                "oidc_configured": oidc().configured,
                 "assets": assets,
                 "node": bool(os.environ.get("TRACKIST_PROJECTS_NODE") or shutil.which("node"))})
         if path == "/.deploy-token" or path.startswith("/assets/"):
@@ -1053,21 +1093,37 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("cache-control","no-store" if path=="/.deploy-token" else "public, max-age=3600")
                 self.end_headers(); self.wfile.write(body); return
             return self.send_json(404, {"ok": False, "error": "not found"})
-        if path == "/login" and method == "GET":
-            return self.send_html(200, LOGIN)
-        if path == "/login" and method == "POST":
-            if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
-            form = urllib.parse.parse_qs(self._raw.decode())
-            given = hashlib.sha256((form.get("passcode", [""])[0]).encode()).hexdigest()
-            if hmac.compare_digest(given, os.environ["CASU_UI_PASSCODE_HASH"]):
+        if path == "/login" and method in ("GET", "HEAD"):
+            qs = urllib.parse.parse_qs(u.query)
+            if self.session():
                 self.send_response(303); self.send_header("location", "/")
-                self.send_header("set-cookie", cookie_header())
                 self.send_header("content-length", "0"); self.end_headers(); return
-            return self.send_html(401, LOGIN.replace("<!--err-->", "<p>wrong passcode</p>"))
+            status, headers, body = oidc().begin_login(qs.get("next", ["/"])[0])
+            return self.send_headers(status, headers, body.encode())
+        if path == "/auth/callback" and method == "GET":
+            qs = urllib.parse.parse_qs(u.query)
+            status, headers, body, sess = oidc().handle_callback(
+                qs, self.headers.get("cookie", ""))
+            if sess:
+                print("oidc login trackist principal=%s" % sess["principal_id"],
+                      flush=True)
+            return self.send_headers(status, headers, body.encode())
+        if path == "/logout" and method in ("GET", "POST"):
+            if method == "POST" and self.session() and not self.csrf_ok():
+                return self.send_json(403, {"ok": False, "error": "csrf required"})
+            status, headers, body = oidc().end_session(
+                self.headers.get("cookie", ""), "/")
+            return self.send_headers(status, headers, body.encode())
         if path == "/":
             return self.send_html(200, INDEX)
         if path == "/api/session" and method == "GET":
-            return self.send_json(200, {"ok": True, "who": self.who()})
+            sess = self.session()
+            return self.send_json(200, {"ok": True, "who": self.who(),
+                "principal_id": sess["principal_id"] if sess else None,
+                "username": sess.get("username") if sess else None,
+                "scopes": sess.get("scopes") if sess else [],
+                "csrf": sess.get("csrf") if sess else None,
+                "login_url": "/login"})
         am = re.match(r"^/api/assets/([0-9a-fA-F]{64})$", path)
         if am:
             # public read by hash (render assets only; uploads are
@@ -1112,12 +1168,15 @@ class H(BaseHTTPRequestHandler):
         who = self.who()
         with db() as c:
             if method == "GET" and not pid:
-                if not who: return self.send_json(401, {"ok": False, "error": "auth required"})
+                if who != "agent" and not self.scope_ok("trackist:projects:read"):
+                    return self.send_json(401 if not self.session() else 403,
+                        {"ok": False, "error": "trackist:projects:read required"})
                 rows = c.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
                 return self.send_json(200, {"projects": [proj_dict(r, full=False) for r in rows]})
             if method == "POST" and not pid:
-                if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
-                if not who: return self.send_json(401, {"ok": False, "error": "auth required"})
+                g = self.write_gate("trackist:projects:write")
+                if g: return self.send_json(*g)
+                who = self.who()
                 if not self.rate_ok("write:" + (who or self.client_address[0])):
                     return self.send_json(429, {"ok": False, "error": "rate limit"})
                 if c.execute("SELECT COUNT(*) FROM projects").fetchone()[0] >= MAX_PROJECTS:
@@ -1139,7 +1198,7 @@ class H(BaseHTTPRequestHandler):
                     song["derived_from"] = src_id
                     title = str(data.get("title") or src["title"])[:200]
                     song["title"] = title
-                    warnings = process_song_bake_true(c, who, song)
+                    warnings = process_song_bake_true(c, self.actor(), song)
                 else:
                     song = data.get("song") or data.get("pattern") or {}
                     if not isinstance(song, dict): return self.send_json(400, {"ok": False, "error": "song object required"})
@@ -1148,15 +1207,15 @@ class H(BaseHTTPRequestHandler):
                         return self.send_json(400, {"ok": False,
                             "error": "; ".join(errs), "errors": errs})
                     title = str(data.get("title") or song.get("title") or "untitled")[:200]
-                    warnings = process_song_bake_true(c, who, song) \
+                    warnings = process_song_bake_true(c, self.actor(), song) \
                         + template_warnings(song)
                 pid = "p-" + secrets.token_hex(10)
                 t = now()
                 c.execute("INSERT INTO projects(id,title,song,version,created_by,created_at,updated_at,derived_from)"
                           " VALUES (?,?,?,?,?,?,?,?)",
-                          (pid, title, json.dumps(song), 1, who, t, t, song.get("derived_from")))
+                          (pid, title, json.dumps(song), 1, self.actor(), t, t, song.get("derived_from")))
                 c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
-                          (pid, 1, json.dumps(song), who, t))
+                          (pid, 1, json.dumps(song), self.actor(), t))
                 row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
                 return self.send_json(201, {"ok": True, "project": proj_dict(row),
                                             "warnings": warnings})
@@ -1170,8 +1229,9 @@ class H(BaseHTTPRequestHandler):
                 rows = c.execute("SELECT * FROM proposals WHERE project_id=? ORDER BY id DESC", (pid,)).fetchall()
                 return self.send_json(200, {"proposals": [prop_dict(r) for r in rows]})
             if method == "POST" and "/proposals" in path and not action:
-                if not auth_configured(): return self.send_json(503, {"ok": False, "error": "auth unconfigured"})
-                if not who: return self.send_json(401, {"ok": False, "error": "auth required"})
+                g = self.write_gate("trackist:projects:write")
+                if g: return self.send_json(*g)
+                who = self.who()
                 if not self.rate_ok("write:" + who):
                     return self.send_json(429, {"ok": False, "error": "rate limit"})
                 pend = c.execute("SELECT COUNT(*) FROM proposals WHERE project_id=? AND status='pending'", (pid,)).fetchone()[0]
@@ -1213,13 +1273,13 @@ class H(BaseHTTPRequestHandler):
                 if "patch" in payload:
                     state = {"baked": 0}
                     warnings += process_bake_true(
-                        c, who, payload["patch"].get("instruments"),
+                        c, self.actor(), payload["patch"].get("instruments"),
                         state=state)
                     warnings += process_bake_true(
-                        c, who, payload["patch"].get("instrumentPool"),
+                        c, self.actor(), payload["patch"].get("instrumentPool"),
                         label="pool instrument", state=state)
                 elif isinstance(payload, dict):
-                    warnings += process_song_bake_true(c, who, payload)
+                    warnings += process_song_bake_true(c, self.actor(), payload)
                 if isinstance(resulting, dict):
                     warnings += template_warnings(resulting)
                 base_version = data.get("base_version", row["version"])
@@ -1227,7 +1287,7 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json(400, {"ok": False, "error": "base_version must be a positive integer"})
                 cur = c.execute("INSERT INTO proposals(project_id,title,payload,rationale,author,created_at,base_version) VALUES (?,?,?,?,?,?,?)",
                     (pid, str(data.get("title") or "pattern proposal")[:200], json.dumps(payload),
-                     str(data.get("rationale") or "")[:2000], who, now(), base_version))
+                     str(data.get("rationale") or "")[:2000], self.actor(), now(), base_version))
                 pr = c.execute("SELECT * FROM proposals WHERE id=?", (cur.lastrowid,)).fetchone()
                 return self.send_json(201, {"ok": True, "proposal": prop_dict(pr),
                     "warnings": warnings,
@@ -1235,6 +1295,10 @@ class H(BaseHTTPRequestHandler):
             if method == "POST" and action:
                 if who != "oz":
                     return self.send_json(403, {"ok": False, "error": "accept/reject is oz-session only"})
+                if not self.scope_ok("trackist:proposals:accept"):
+                    return self.send_json(403, {"ok": False, "error": "trackist:proposals:accept required"})
+                if not self.csrf_ok():
+                    return self.send_json(403, {"ok": False, "error": "csrf required"})
                 pr = c.execute("SELECT * FROM proposals WHERE id=? AND project_id=?", (prop_id, pid)).fetchone()
                 if not pr: return self.send_json(404, {"ok": False, "error": "unknown proposal"})
                 if pr["status"] != "pending":
@@ -1264,7 +1328,7 @@ class H(BaseHTTPRequestHandler):
                         c.execute("UPDATE projects SET song=?, version=?, updated_at=?, derived_from=? WHERE id=?",
                                   (json.dumps(song), v, now(), song.get("derived_from"), pid))
                     c.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
-                              (pid, v, json.dumps(song), "oz-accept:" + pr["author"], now()))
+                              (pid, v, json.dumps(song), "oz-accept:" + str(self.actor()) + ":" + pr["author"], now()))
                     c.execute("UPDATE proposals SET status='accepted', decided_at=? WHERE id=?", (now(), prop_id))
                 pr = c.execute("SELECT * FROM proposals WHERE id=?", (prop_id,)).fetchone()
                 row = c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
@@ -1274,12 +1338,6 @@ class H(BaseHTTPRequestHandler):
                                 if action == "accept" else []})
             return self.send_json(405, {"ok": False, "error": "method not allowed"})
 
-LOGIN = """<!doctype html><title>trackist projects</title>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<body style="font-family:system-ui;background:#111418;color:#eee;padding:2rem">
-<h1>trackist projects</h1><!--err-->
-<form method=post action=/login><label>passcode <input type=password name=passcode autocomplete=current-password></label>
-<button>log in</button></form></body>"""
 INDEX = """<!doctype html><title>trackist projects</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <meta name=description content="server-side trackist projects under permanent p-id links; agents propose, oz accepts.">

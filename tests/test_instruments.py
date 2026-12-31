@@ -39,18 +39,31 @@ def req(method, path, body=None, headers=None, port=None):
         try: return e.code, json.loads(raw), e.headers
         except Exception: return e.code, raw, e.headers
 AGENT = {"authorization": "Bearer tok"}
+def seed_session(tmp):
+    """seeded unified-auth property session (real oidc flow is
+    covered in test_oidc_auth.py); returns auth headers."""
+    import hashlib as _h, json as _j, time as _t
+    rec = {"principal_id": "principal-test-1", "username": "oz",
+           "scopes": ["openid", "profile", "trackist:projects:read",
+                      "trackist:projects:write",
+                      "trackist:proposals:accept"],
+           "csrf": "test-csrf", "created_at": int(_t.time()),
+           "expires_at": int(_t.time()) + 86400,
+           "introspected_at": int(_t.time())}
+    with open(tmp + "/oidc-sessions.json", "w") as f:
+        _j.dump({_h.sha256(b"test-session-token").hexdigest(): rec}, f)
+    return {"cookie": "__Host-trackist_session=test-session-token",
+            "x-csrf-token": "test-csrf"}
+
 def oz_cookie(port=None):
-    port = PORT if port is None else port
-    r = urllib.request.Request(f"http://127.0.0.1:{port}/login",
-                               data=b"passcode=pw", method="POST")
-    class NoRedir(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a, **k): return None
-    try: urllib.request.build_opener(NoRedir).open(r)
-    except urllib.error.HTTPError as e:
-        return {"cookie": e.headers["set-cookie"].split(";")[0]}
+    # seeded unified-auth session; start_server seeds the file
+    # beside each db (real oidc flow: test_oidc_auth.py).
+    return {"cookie": "__Host-trackist_session=test-session-token",
+            "x-csrf-token": "test-csrf"}
 def start_server(port, db, extra_env=None):
-    env = {**os.environ, "CASU_UI_PASSCODE_HASH": hashlib.sha256(b"pw").hexdigest(),
-           "TRACKIST_PROJECTS_SECRET": "s", "TRACKIST_PROJECTS_AGENT_TOKEN": "tok",
+    seed_session(os.path.dirname(os.path.abspath(db)))
+    env = {**os.environ, "AUTH_CLIENT_TRACKIST_SECRET": "test-client-secret",
+           "TRACKIST_PROJECTS_AGENT_TOKEN": "tok",
            "TRACKIST_SCHEMA_URL": f"http://127.0.0.1:{SCHEMA_PORT}/instrument-schema.json",
            **(extra_env or {})}
     p = subprocess.Popen([sys.executable, ROOT+"/server/app.py", "--port", str(port),

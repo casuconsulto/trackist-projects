@@ -7,12 +7,30 @@ def req(method, path, body=None, headers=None):
     try:
         with urllib.request.urlopen(r) as resp: return resp.status, json.load(resp), resp.headers
     except urllib.error.HTTPError as e: return e.code, json.load(e), e.headers
+
+def seed_session(tmp):
+    """seeded unified-auth property session (real oidc flow is
+    covered in test_oidc_auth.py); returns auth headers."""
+    import hashlib as _h, json as _j, time as _t
+    rec = {"principal_id": "principal-test-1", "username": "oz",
+           "scopes": ["openid", "profile", "trackist:projects:read",
+                      "trackist:projects:write",
+                      "trackist:proposals:accept"],
+           "csrf": "test-csrf", "created_at": int(_t.time()),
+           "expires_at": int(_t.time()) + 86400,
+           "introspected_at": int(_t.time())}
+    with open(tmp + "/oidc-sessions.json", "w") as f:
+        _j.dump({_h.sha256(b"test-session-token").hexdigest(): rec}, f)
+    return {"cookie": "__Host-trackist_session=test-session-token",
+            "x-csrf-token": "test-csrf"}
+
 class T(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
-        env = {**os.environ, "CASU_UI_PASSCODE_HASH": hashlib.sha256(b"pw").hexdigest(),
-               "TRACKIST_PROJECTS_SECRET":"s", "TRACKIST_PROJECTS_AGENT_TOKEN":"tok"}
+        env = {**os.environ, "AUTH_CLIENT_TRACKIST_SECRET":"test-client-secret",
+               "TRACKIST_PROJECTS_AGENT_TOKEN":"tok"}
+        cls.oz = seed_session(cls.tmp)
         cls.p = subprocess.Popen([sys.executable, ROOT+"/server/app.py","--port","18141",
             "--db", cls.tmp+"/t.db"], env=env, stdout=subprocess.DEVNULL)
         for _ in range(50):
@@ -35,16 +53,10 @@ class T(unittest.TestCase):
         self.assertEqual(s,201); prop=b["proposal"]["id"]
         s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},{"authorization":"Bearer tok"})
         self.assertEqual(s,403)  # agent cannot accept
-        # oz login
-        r = urllib.request.Request("http://127.0.0.1:18141/login", data=b"passcode=pw", method="POST")
-        class NoRedir(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self,*a,**k): return None
-        try: urllib.request.build_opener(NoRedir).open(r)
-        except urllib.error.HTTPError as e: cookie=e.headers["set-cookie"].split(";")[0]
-        s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},{"cookie":cookie})
+        s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},self.oz)
         self.assertEqual(s,200); self.assertEqual(b["project"]["version"],2)
         self.assertEqual(b["project"]["song"]["patterns"][0]["lines"]["0"],"C2")
-        s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},{"cookie":cookie})
+        s,b,_ = req("POST",f"/api/projects/{pid}/proposals/{prop}/accept",{},self.oz)
         self.assertEqual(s,409)
     def test_cors_and_session(self):
         good="https://trackist.preview.casuconsulto.click"
@@ -71,12 +83,7 @@ class T(unittest.TestCase):
         s,h=raw("OPTIONS",{"origin":"https://evil.example"})
         self.assertEqual(s,403); self.assertIsNone(h.get("access-control-allow-origin"))
         # oz session reports who=oz
-        r=urllib.request.Request("http://127.0.0.1:18141/login",data=b"passcode=pw",method="POST")
-        class NoRedir(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self,*a,**k): return None
-        try: urllib.request.build_opener(NoRedir).open(r)
-        except urllib.error.HTTPError as e: cookie=e.headers["set-cookie"].split(";")[0]
-        s,b,h=req("GET","/api/session",headers={"origin":good,"cookie":cookie})
+        s,b,h=req("GET","/api/session",headers={"origin":good,**self.oz})
         self.assertEqual(b["who"],"oz")
     def test_unread_body_does_not_garble_next_request(self):
         # dec 23 flip verify: early 401 returns must drain the
