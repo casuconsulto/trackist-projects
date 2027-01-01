@@ -61,7 +61,7 @@ the db — and the entry keeps `baked_from` provenance, so a bake is
 reversible and identical params hit the existing asset instead of
 re-rendering. preset params resolve from `instrument-schema.json`
 (env `TRACKIST_SCHEMA_URL`, cached 10 minutes); there is no preset
-table in python. an agent bake lands as a proposal; an oz-session
+table in the backend. an agent bake lands as a proposal; an oz-session
 bake applies directly as a new version. a pool sub-instrument
 bakes in place in `instrumentPool` (`{pool_id}`), and a meta kit
 pad bakes its child in place (`{instrument_index, pad_note}` —
@@ -141,18 +141,26 @@ which hold the token server-side.
 
 ## run / deploy
 
-stdlib python3 + node (bake renders), sqlite (wal) beside the
+javascript/bun + node (bake renders), sqlite (wal) beside the
 service, outside deploy dist. asset blobs live in `assets/`
-beside the db file.
+beside the db file. ported from python 2026-12-31
+(`server/app.js` + `server/oidc.js`); the python tree
+(`server/app.py` + `server/oidc_auth.py`) stays in repo and on
+the box as rollback on the same db/session file.
 
 ```sh
-python3 server/app.py --port 8141 --db trackist-projects.db --env .env
+bun server/app.js --port 8141 --db trackist-projects.db --env .env
+bun test tests/app.test.js
+bun tests/differential.mjs   # py-vs-js parity, fresh dbs
 python3 -m unittest discover tests
 tools/refresh-vendor.sh   # re-vendor synth engines from frontend
 ```
 
-deploy through the driver, preview/dev first; see registry entry
-`trackist-projects` in deploy-budget. the same service/db backs
+deploy through the driver; registry component
+`trackist/projects@dev` in deploy-budget (dev-environment unit
+serving the prod api — mixed-environment wiring declared
+there; resident tenancy earned by serving prod, not
+on-demand). the same service/db backs
 canonical `/api/projects`, so changes stay additive and
 backward-compatible. human login is unified auth (oidc client
 `trackist` at auth.casuconsulto.click; scopes
